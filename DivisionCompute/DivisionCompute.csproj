@@ -8,32 +8,22 @@
     <Title>Division Compute</Title>
     <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
     <PackageId>NorthRoc.$(AssemblyName)</PackageId>
-    <Version>0.5.0</Version>
+    <Version>0.5.1</Version>
     <Authors>Rex Woodfield</Authors>
     <Company>NorthRoc Studios</Company>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <Description>DivisionCompute is a source-to-source compiler and runtime that lets you write HLSL compute shaders directly in C#</Description>
+    <Description>A Roslyn source generator and runtime that turns C# structs into HLSL compute shaders - at build time, with a runtime fallback for hot reload. Direct3D 11 on Windows. No engine required.</Description>
     <RepositoryUrl>https://github.com/NorthRocStudios/DivisionCompute</RepositoryUrl>
-    <PackageTags>compiler;hlsl;shader;translate;compute;gpu;cpu;csharp;windows</PackageTags>
-    <PackageReleaseNotes>Added:
-- Build-time shader generation: a Roslyn source generator translates [Shader] structs during dotnet build and bakes HLSL, kernel names, resource layout, packed uniform layout, and a normalized source hash into the assembly (no Roslyn or reflection at startup)
-- Hot reload detection: if a shader's source file changes after the build, TranslateShader falls back to Roslyn automatically and CreateShader uses reflection layouts (UsedGeneratedDescriptor=false); disable with DIVISION_DISABLE_SOURCE_CHANGE_DETECTION=1
-- Runtime translation is still the fallback: PreferGeneratedDescriptors, DIVISION_FORCE_RUNTIME_TRANSLATION=1, [Shader(GenerateDescriptor = false)], and DivisionShaderDescriptors.Unregister
-- Shader translation errors now surface as build errors (DIVSGEN001/DIVSGEN002)
-- TranslateShaders / CompileShaders batch APIs that parallelize across shaders and share one Roslyn compilation
-- Kernel compilation (D3DCompile) now runs in parallel across a shader's kernels
-- Structured-buffer element structs declared in referenced assemblies are emitted from metadata
-- Symbol-based uniform/resource layout shared by the runtime translator and the generator
-Changed:
-- One Roslyn compilation and metadata reference set per project instead of one per shader (~20x cheaper per translation); UseSharedCompilation=false restores the old behaviour
-- Microsoft.CodeAnalysis.CSharp replaces the Microsoft.CodeAnalysis meta-package (smaller deployment)
-Fixed:
-- Structured-buffer element validation now applies when translating from source without a runtime type
-- Cross-file struct declarations are translated with the semantic model of their own syntax tree</PackageReleaseNotes>
+    <PackageTags>compiler;hlsl;shader;translate;compute;gpu;cpu;csharp;windows;source-generator;roslyn;dotnet10;gpu-computing</PackageTags>
+    <PackageReleaseNotes>Documentation and packaging release. No runtime or API changes.
+
+- README: corrected the platform and compatibility claims. The package is Direct3D 11 on Windows, has a ComputeSharp-shaped API rather than a drop-in one, targets shader model 5.x via FXC, and documents the surface that will stay stable before 1.0.
+- Package: new description (Direct3D 11 on Windows, no engine required), expanded tags, and the license-acceptance prompt removed (MIT).
+- Repository: the TranslatorConsole end-to-end verification harness is now published (repository only, not part of this package).</PackageReleaseNotes>
     <Copyright>Copyright (c) 2026 Rex Woodfield and NorthRoc Studios contributors</Copyright>
     <RootNamespace>DivisionEngine</RootNamespace>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <PackageRequireLicenseAcceptance>True</PackageRequireLicenseAcceptance>
+    <PackageRequireLicenseAcceptance>False</PackageRequireLicenseAcceptance>
     <GenerateDocumentationFile>True</GenerateDocumentationFile>
   </PropertyGroup>
 

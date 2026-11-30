@@ -6,19 +6,19 @@
 [![Platform](https://img.shields.io/badge/platform-Windows-blue)](https://github.com/NorthRocStudios/DivisionCompute)
 [![GPU](https://img.shields.io/badge/GPU-Direct3D%2011-green)](https://learn.microsoft.com/en-us/windows/win32/direct3d11/atoc-dx-graphics-direct3d-11)
 
-**Write your compute shaders in C#. Run them anywhere.**
+**Your compute shaders are C#. DivisionCompute compiles them to HLSL at build time — and at runtime when you edit them — from one translator, with byte-identical output.**
 
-DivisionCompute is a source-to-source compiler and runtime that lets you write HLSL compute shaders directly in C#. It translates your C# code to HLSL at runtime, compiles it, and executes it on the GPU using Direct3D 11. It's designed as a drop-in replacement for [ComputeSharp](https://github.com/Sergio0694/ComputeSharp), offering you full control over the pipeline without being locked into a specific runtime.
+DivisionCompute is a source-to-source compiler and runtime that lets you write HLSL compute shaders directly in C#. A Roslyn source generator translates `[Shader]` structs to HLSL during `dotnet build` and bakes the HLSL, kernel names, resource layout, packed uniform layout, and source hash into the assembly. The runtime translator takes over when a shader's source changes, so hot reload still works.
 
-This library is part of the [Division Engine](https://github.com/NorthRocStudios/DivisionEngine) project.
+The current backend is Direct3D 11 on Windows; the API is ComputeSharp-shaped, not a drop-in replacement. The core translator is backend-agnostic, but a Vulkan backend is planned, not started. **No engine required.** The `DivisionEngine` namespace is shared with [Division Engine](https://github.com/NorthRocStudios/DivisionEngine) for convenience, but nothing in this package references the engine. [MIT](https://github.com/NorthRocStudios/DivisionCompute/blob/master/LICENSE.txt).
 
 ## ✨ Features
 
 - **Write Shaders in C#**: Use familiar C# syntax, structs, and methods to define your GPU kernels.
 - **Build-Time or Runtime Compilation**: A source generator translates `[Shader]` structs during `dotnet build` and bakes the HLSL and layouts into the assembly, so startup does no Roslyn work. Shaders with no generated descriptor (or translated from changed source) still go through the runtime translator.
 - **Runtime Compilation**: Compile new shaders on the fly without needing to restart your application or pre-compile.
-- **Cross-Platform Ready**: The generated HLSL is compatible with multiple backends. The included runtime uses D3D11, but the core translation is backend-agnostic, paving the way for SPIR-V and other graphics APIs.
-- **Familiar API**: The goal is a simple, intuitive API that feels like ComputeSharp, with methods for compiling shaders, binding resources, dispatching kernels, and reading back data.
+- **Backend-Agnostic Translation**: The translator emits plain HLSL, not D3D11-specific bytecode. The included runtime is Direct3D 11; see [What this isn't](https://github.com/NorthRocStudios/DivisionCompute#what-this-isnt) for the platform limits.
+- **ComputeSharp-Shaped API**: The concepts will feel familiar if you are coming from ComputeSharp, but this is not a drop-in replacement: expect to adapt host code, not just change a `using`.
 - **Unity-Style Parameters**: Plain fields on the shader become uniforms, set with `shader.SetFloat("width", 1280)` / `SetVector` / `SetInt` / `SetBool` - no parameter structs or manual constant-buffer packing.
 - **Structured Buffers**: Upload arrays of structs, read them with `StructuredBuffer<T>`, write them with `RWStructuredBuffer<T>`, and read the results back without hand-building D3D11 views.
 - **Unified Resource Types**: The same `StructuredBuffer<T>`, `RWStructuredBuffer<T>`, `Texture2D<T>`, and `Texture3D<T>` types are used in shader code and on the CPU for allocation and readback.
@@ -29,7 +29,7 @@ This library is part of the [Division Engine](https://github.com/NorthRocStudios
 ### Prerequisites
 
 - .NET 10.0 or later
-- Windows (the current D3D11 runtime backend is Windows-only, but a cross-platform Vulkan backend is planned)
+- Windows 10 or 11 (Direct3D 11 only today; see [What this isn't](https://github.com/NorthRocStudios/DivisionCompute#what-this-isnt))
 
 ### Installation
 
@@ -38,6 +38,22 @@ You can install DivisionCompute via NuGet:
 ```bash
 dotnet add package NorthRoc.DivisionCompute
 ```
+
+## What this isn't
+
+- **Not cross-platform yet.** Direct3D 11 on Windows. The core translator is backend-agnostic
+  and a Vulkan backend is planned, but "planned" means no code has been written. If you need
+  Linux or macOS today, this is not for you yet.
+- **Not a ComputeSharp drop-in.** The API is ComputeSharp-shaped, not compatible.
+  `Device.For(...)` and `Allocate`/`Readback` do not map one-to-one; a real drop-in facade does
+  not exist.
+- **Not shader model 6.** D3D11 consumes DXBC, so the backend is FXC and shader model 5.x.
+  DXC and DXIL need D3D12; a D3D12 backend is the natural place that changes.
+- **Not 1.0.** Versions 0.1 through 0.5 shipped in eight weeks with breaking changes between
+  them. Before 1.0 I will not break `[Shader]`, `[Kernel]`, `[ShaderResource]`,
+  `DivisionComputeContext`, `DivisionShader.Set*`, `StructuredBuffer<T>`,
+  `RWStructuredBuffer<T>`, `Texture2D<T>`, `Texture3D<T>`, or the `DIVSGEN001`/`DIVSGEN002`
+  diagnostic ids. Everything else may change in a minor version.
 
 ## ⚡ Build-Time Shader Generation
 
@@ -119,9 +135,12 @@ breakdown of translation, kernel compilation, and the generated-descriptor path.
 
 ### Verification harness
 
-`dotnet run --project TranslatorConsole` runs the end-to-end suite. It covers the
-shader features (textures, structured buffers, multi-kernel dispatch, stale
-binding) and the compiler invariants added for build-time generation:
+`dotnet run --project TranslatorConsole` runs the end-to-end suite. It needs Windows,
+the .NET 10 SDK, and a D3D11-capable GPU, and it exits with code 1 if any check fails.
+See [TranslatorConsole/README.md](https://github.com/NorthRocStudios/DivisionCompute/blob/master/TranslatorConsole/README.md) for requirements, output
+locations, and the benchmark. It covers the shader features (textures, structured
+buffers, multi-kernel dispatch, stale binding) and the compiler invariants added for
+build-time generation:
 
 - every generated descriptor's resource and uniform layout matches the
   reflection-based layout the runtime builds;
@@ -134,9 +153,14 @@ binding) and the compiler invariants added for build-time generation:
 - shaders without a descriptor (`[Shader(GenerateDescriptor = false)]`, or a build
   where the generator did not run) still translate, dispatch, and read back.
 
-Build the same suite with `-p:EnableDivisionShaderGenerator=false` to verify the
-runtime-only fallback: descriptor assertions are skipped and translation runs
-through Roslyn.
+Run the same suite against a build without the source generator:
+
+```powershell
+dotnet build TranslatorConsole -c Debug -t:Rebuild -p:EnableDivisionShaderGenerator=false
+dotnet run --project TranslatorConsole -c Debug --no-build
+```
+
+Descriptor assertions are skipped and translation runs through Roslyn.
 
 ## 🧠 Shader Compilation Cache
 
