@@ -5,6 +5,7 @@
 [![.NET](https://img.shields.io/badge/.NET-10.0-purple)](https://dotnet.microsoft.com/)
 [![Platform](https://img.shields.io/badge/platform-Windows-blue)](https://github.com/NorthRocStudios/DivisionCompute)
 [![GPU](https://img.shields.io/badge/GPU-Direct3D%2011-green)](https://learn.microsoft.com/en-us/windows/win32/direct3d11/atoc-dx-graphics-direct3d-11)
+[![Build](https://img.shields.io/github/actions/workflow/status/NorthRocStudios/DivisionCompute/ci.yml?branch=master&label=build)](https://github.com/NorthRocStudios/DivisionCompute/actions/workflows/ci.yml)
 
 **Your compute shaders are C#. DivisionCompute compiles them to HLSL at build time — and at runtime when you edit them — from one translator, with byte-identical output.**
 

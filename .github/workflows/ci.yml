@@ -1,0 +1,42 @@
+name: CI
+
+# A push to master, a pull request targeting master, or the "Run workflow"
+# button in the Actions tab starts a run.
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+  workflow_dispatch:
+
+# This workflow only reads the repository. Least privilege.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build
+    # DivisionCompute is Windows/Direct3D 11. Building does not create a GPU
+    # device, so a standard hosted Windows runner is enough.
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          # The project targets net10.0. This mirrors the SDK used locally and
+          # in the DivisionMath workflow.
+          dotnet-version: '11.0.x'
+
+      - name: Show SDK version
+        run: dotnet --version
+
+      - name: Restore
+        run: dotnet restore DivisionCompute.slnx
+
+      - name: Build
+        run: dotnet build DivisionCompute.slnx --configuration Release --no-restore
