@@ -5,7 +5,6 @@
 // of the DivisionCompute License. See the LICENSE.txt file in the
 // project root for full license terms.
 //
-using System.Diagnostics;
 using System.Text;
 using DivisionCompute.Tests.Shaders;
 using DivisionEngine;
@@ -13,8 +12,6 @@ using DivisionEngine.Graphics;
 using DivisionEngine.MathLib;
 using Vortice.Direct3D;
 using Vortice.Direct3D12;
-using Vortice.Direct3D12.Debug;
-using Vortice.DXGI;
 
 namespace DivisionCompute.Tests;
 

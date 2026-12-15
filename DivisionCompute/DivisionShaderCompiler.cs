@@ -15,7 +15,6 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
-using Vortice.Direct3D;
 using Vortice.Dxc;
 
 namespace DivisionEngine

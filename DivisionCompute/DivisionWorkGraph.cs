@@ -5,9 +5,6 @@
 // of the DivisionCompute License. See the LICENSE.txt file in the
 // project root for full license terms.
 //
-using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DivisionEngine.Graphics;
@@ -428,7 +425,7 @@ namespace DivisionEngine
                     $"Work graph '{ShaderName}' has {_entrypointNames.Count} entrypoints; " +
                     "call Dispatch(entrypointName, ...) to choose one.");
 
-            DispatchEntrypoint(_entrypointNames[0], ReadOnlySpan<byte>.Empty, 0, 0, hasRecords: false, queue);
+            DispatchEntrypoint(_entrypointNames[0], [], 0, 0, hasRecords: false, queue);
         }
 
         /// <summary>Dispatches one empty input record to a named entrypoint.</summary>
@@ -439,7 +436,7 @@ namespace DivisionEngine
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(entrypointName);
             ArgumentNullException.ThrowIfNull(queue);
-            DispatchEntrypoint(entrypointName, ReadOnlySpan<byte>.Empty, 0, 0, hasRecords: false, queue);
+            DispatchEntrypoint(entrypointName, [], 0, 0, hasRecords: false, queue);
         }
 
         /// <summary>

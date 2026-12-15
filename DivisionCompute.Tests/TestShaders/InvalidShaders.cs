@@ -6,7 +6,6 @@
 // project root for full license terms.
 //
 using DivisionEngine;
-using DivisionEngine.Graphics;
 using DivisionEngine.MathLib;
 
 namespace DivisionCompute.Tests.Shaders;

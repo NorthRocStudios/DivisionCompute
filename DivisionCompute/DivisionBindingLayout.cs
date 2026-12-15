@@ -5,9 +5,6 @@
 // of the DivisionCompute License. See the LICENSE.txt file in the
 // project root for full license terms.
 //
-using System;
-using System.Collections.Generic;
-using System.Linq;
 using Vortice.Direct3D12;
 
 namespace DivisionEngine
