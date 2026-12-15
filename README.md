@@ -2,13 +2,11 @@
 
 [![NuGet](https://img.shields.io/nuget/v/NorthRoc.DivisionCompute?label=NuGet&logo=nuget)](https://www.nuget.org/packages/NorthRoc.DivisionCompute/)
 [![NuGet Downloads](https://img.shields.io/nuget/dt/NorthRoc.DivisionCompute?label=Downloads&logo=nuget)](https://www.nuget.org/packages/NorthRoc.DivisionCompute/)
-[![.NET](https://img.shields.io/badge/.NET-10.0-purple)](https://dotnet.microsoft.com/)
-[![Platform](https://img.shields.io/badge/platform-Windows-blue)](https://github.com/NorthRocStudios/DivisionCompute)
-[![GPU](https://img.shields.io/badge/GPU-Direct3D%2012-green)](https://learn.microsoft.com/en-us/windows/win32/direct3d12/direct3d-12-graphics)
-[![API](https://img.shields.io/badge/API-ComputeSharp--shaped-blue)](https://github.com/NorthRocStudios/DivisionCompute)
 [![Build](https://img.shields.io/github/actions/workflow/status/NorthRocStudios/DivisionCompute/ci.yml?branch=master&label=build)](https://github.com/NorthRocStudios/DivisionCompute/actions/workflows/ci.yml)
+[![.NET](https://img.shields.io/badge/.NET-10.0-purple)](https://dotnet.microsoft.com/)
+[![GPU](https://img.shields.io/badge/GPU-Direct3D%2012-green)](https://learn.microsoft.com/en-us/windows/win32/direct3d12/direct3d-12-graphics)
 
-**Your compute shaders are C#. DivisionCompute translates them to HLSL and compiles them to DXIL with DXC — at build time and at runtime when you edit them.**
+**Your compute shaders are C#. DivisionCompute translates them to HLSL and compiles them to DXIL with DXC - at build time and at runtime when you edit them.**
 
 DivisionCompute is a source-to-source compiler and runtime that lets you write compute shaders directly in C#. A Roslyn source generator translates `[Shader]` and `[WorkGraph]` structs to HLSL during `dotnet build` and bakes the HLSL, kernel/node names, resource layout, packed uniform layout, and source hash into the assembly. The runtime translator takes over when a shader's source changes, so hot reload still works.
 
@@ -27,7 +25,7 @@ The current backend is **Direct3D 12 on Windows** and compiles with **DXC** to *
 - **Async Compute**: `DirectQueue`, `ComputeQueue`, and `CopyQueue`, explicit fences and waits, batched command lists, and automatic cross-queue hazard handling by default.
 - **Unified Resource Types**: The same `StructuredBuffer<T>`, `RWStructuredBuffer<T>`, `Texture2D<T>`, `Texture3D<T>`, and typed buffer classes are used in shader code and on the CPU for allocation and readback.
 - **Runtime-Friendly Resource Mode**: `GetData`, `SetData`, `CopyTo`, and partial-range writes work without a device context, with an optional queue parameter.
-- **Unity-Style Parameters**: Plain fields on the shader struct become uniforms, set with `shader.SetFloat`, `SetVector`, `SetInt`, `SetBool`, or generic `Set<T>` — no parameter structs or manual packing.
+- **Unity-Style Parameters**: Plain fields on the shader struct become uniforms, set with `shader.SetFloat`, `SetVector`, `SetInt`, `SetBool`, or generic `Set<T>` - no parameter structs or manual packing.
 - **Fast Iteration**: Build-time translation, parallel per-kernel DXC compilation, a generated-descriptor path, and a `.dxil` disk cache.
 - **CPU/GPU Parity**: Paired with [DivisionMath](https://github.com/NorthRocStudios/DivisionMath), the same math types and rules run on CPU and GPU.
 - **Verification Suite**: The repository includes an end-to-end test runner that exercises every feature on hardware and WARP with the Direct3D 12 debug layer.
