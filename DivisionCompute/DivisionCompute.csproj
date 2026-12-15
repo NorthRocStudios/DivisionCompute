@@ -12,14 +12,17 @@
     <Authors>Rex Woodfield</Authors>
     <Company>NorthRoc Studios</Company>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <Description>A Roslyn source generator and runtime that turns C# structs into HLSL compute shaders - at build time, with a runtime fallback for hot reload. Direct3D 11 on Windows. No engine required.</Description>
+    <Description>A Roslyn source generator and runtime that turns C# structs into HLSL compute shaders - at build time, with a runtime fallback for hot reload. Direct3D 12 and DXC on Windows. No engine required.</Description>
     <RepositoryUrl>https://github.com/NorthRocStudios/DivisionCompute</RepositoryUrl>
-    <PackageTags>compiler;hlsl;shader;translate;compute;gpu;cpu;csharp;windows;source-generator;roslyn;dotnet10;gpu-computing</PackageTags>
-    <PackageReleaseNotes>Documentation and packaging release. No runtime or API changes.
+    <PackageTags>compiler;hlsl;shader;translate;compute;gpu;cpu;csharp;windows;source-generator;roslyn;dotnet10;gpu-computing;direct3d12;dxc;dxil</PackageTags>
+    <PackageReleaseNotes>Direct3D 12 and DXC migration.
 
-- README: corrected the platform and compatibility claims. The package is Direct3D 11 on Windows, has a ComputeSharp-shaped API rather than a drop-in one, targets shader model 5.x via FXC, and documents the surface that will stay stable before 1.0.
-- Package: new description (Direct3D 11 on Windows, no engine required), expanded tags, and the license-acceptance prompt removed (MIT).
-- Repository: the TranslatorConsole end-to-end verification harness is now published (repository only, not part of this package).</PackageReleaseNotes>
+- Backend/compiler: Direct3D 12 (Vortice.Direct3D12 3.8.3) replaces Direct3D 11; DXC 1.9.2602.17 via Vortice.Dxc 3.8.3 replaces FXC. Shaders compile to DXIL for shader models 6.0-6.9 (work graphs use lib_6_8). DXC native binaries arrive through Vortice.Dxc.Native.
+- Breaking (Direct3D 12 only): Device is now ID3D12Device; the immediate Context property is gone in favor of DirectQueue/ComputeQueue/CopyQueue and command lists; GetData/SetData/CopyTo no longer take a device context; ShaderFlags moved from Vortice.D3DCompiler to DivisionEngine; .dxbc caches are ignored; resource constructors, view properties, CPU indexers, and the raw SetUav/SetSrv/SetConstantBuffer binding helpers were removed. See docs/MIGRATION.md.
+- New shader features: [GroupShared] arrays and Barriers; Wave/Quad intrinsics (Wave.Match and Wave.MultiPrefix require shader model 6.5); [WorkGraph]/[Node] work graphs with broadcasting/coalescing/thread nodes, CPU input records, node arrays, and multiple entrypoints.
+- New runtime features: async compute queues, fences, batched command lists, automatic cross-queue hazard handling, typed Buffer&lt;T&gt;.SetData, and element-offset partial buffer uploads.
+- Compiler: DXC flag mapping, context-aware compiler constructor, .dxil disk cache, IsWorkGraph on compilation/descriptor results, and Buffer&lt;T&gt;.Length/RWBuffer&lt;T&gt;.Length translated via GetDimensions.
+- Tests/docs: DivisionCompute.Tests (hardware + WARP, D3D12 debug layer) replaces TranslatorConsole; README, CI, and docs/MIGRATION.md updated.</PackageReleaseNotes>
     <Copyright>Copyright (c) 2026 Rex Woodfield and NorthRoc Studios contributors</Copyright>
     <RootNamespace>DivisionEngine</RootNamespace>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
@@ -32,13 +35,17 @@
       <Pack>True</Pack>
       <PackagePath>\</PackagePath>
     </None>
+    <None Include="..\docs\MIGRATION.md">
+      <Pack>True</Pack>
+      <PackagePath>docs\</PackagePath>
+    </None>
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
     <PackageReference Include="NorthRoc.DivisionMath" Version="0.3.1" />
-    <PackageReference Include="Vortice.D3DCompiler" Version="3.8.3" />
-    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Vortice.Direct3D12" Version="3.8.3" />
+    <PackageReference Include="Vortice.Dxc" Version="3.8.3" />
   </ItemGroup>
 
   <ItemGroup>

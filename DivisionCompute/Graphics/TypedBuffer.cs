@@ -2,217 +2,143 @@
 // Copyright (c) 2026 Rex Woodfield and DivisionCompute contributors
 //
 // This file is part of DivisionCompute and is subject to the terms
-// of the DivisionCompute License. See the LICENSE.txt file in the project root
-// for full license terms.
+// of the DivisionCompute License. See the LICENSE.txt file in the
+// project root for full license terms.
 //
-using Vortice.Direct3D11;
+using System;
+using System.Runtime.InteropServices;
+using Vortice.Direct3D12;
+using Vortice.DXGI;
 
 namespace DivisionEngine.Graphics
 {
     /// <summary>
-    /// CPU-side half of <see cref="Buffer{T}"/>: owns a typed D3D11 buffer and its
-    /// shader-resource view. Translates to HLSL <c>Buffer&lt;T&gt;</c> in shader code.
+    /// CPU-side owner of a read-only typed Direct3D 12 buffer. Translates to HLSL
+    /// <c>Buffer&lt;T&gt;</c>.
     /// </summary>
-    /// <remarks>
-    /// Unlike <see cref="StructuredBuffer{T}"/>, a typed buffer uses a DXGI format, so
-    /// <typeparamref name="T"/> must be a scalar or vector with a matching format
-    /// (<c>float</c>, <c>int</c>, <c>uint</c>, and their 2/3/4 component vectors).
-    /// </remarks>
-    public sealed partial class Buffer<T> : IDisposable where T : unmanaged
+    public sealed partial class Buffer<T> : DivisionBufferBase where T : unmanaged
     {
-        private readonly ID3D11Device _device;
-        private readonly int _count;
-
-        /// <summary>
-        /// The underlying D3D11 buffer resource.
-        /// </summary>
-        public ID3D11Buffer Resource { get; }
-
-        /// <summary>
-        /// The shader-resource view used when binding this buffer to a shader.
-        /// </summary>
-        public ID3D11ShaderResourceView Srv { get; }
-
-        /// <summary>
-        /// Number of elements in the buffer.
-        /// </summary>
-        public int Count => _count;
-
-        /// <summary>
-        /// Number of elements in the buffer. Shader code also sees this as a
-        /// <c>GetDimensions</c> helper.
-        /// </summary>
-        public int Length => _count;
-
-        /// <summary>
-        /// Size of one element in bytes.
-        /// </summary>
-        public int ElementSize { get; }
-
-        /// <summary>
-        /// Total buffer size in bytes.
-        /// </summary>
-        public long SizeInBytes => (long)Count * ElementSize;
-
-        /// <summary>
-        /// Creates a typed buffer and uploads <paramref name="data"/>.
-        /// </summary>
-        /// <param name="device">The D3D11 device that owns the buffer.</param>
-        /// <param name="data">The initial element data. Must not be empty.</param>
-        public Buffer(ID3D11Device device, ReadOnlySpan<T> data)
+        /// <summary>Creates a typed buffer and uploads <paramref name="data"/>.</summary>
+        public Buffer(DivisionComputeContext context, ReadOnlySpan<T> data)
+            : base(
+                context,
+                CreateResource(context, data),
+                data.Length,
+                GpuBufferHelpers.GetTypedElementSize<T>(),
+                DXGIFormatMapper.GetFormat<T>(),
+                structured: false,
+                writable: false)
         {
-            ArgumentNullException.ThrowIfNull(device);
+            GpuBufferHelpers.UploadInitialData(context, this, MemoryMarshal.AsBytes(data));
+        }
+
+        private static ID3D12Resource CreateResource(DivisionComputeContext context, ReadOnlySpan<T> data)
+        {
             if (data.IsEmpty)
                 throw new ArgumentException("A GPU buffer must contain at least one element.", nameof(data));
 
-            _device = device;
-            _count = data.Length;
-            ElementSize = GpuBufferHelpers.GetTypedElementSize<T>();
-            Resource = device.CreateBuffer(
-                data,
-                BindFlags.ShaderResource,
-                ResourceUsage.Default,
-                CpuAccessFlags.None,
-                ResourceOptionFlags.None,
-                sizeInBytes: checked((uint)SizeInBytes),
-                structureByteStride: 0);
-
-            Srv = device.CreateShaderResourceView(
-                Resource,
-                new ShaderResourceViewDescription(Resource, DXGIFormatMapper.GetFormat<T>(), 0, (uint)Count));
+            int elementSize = GpuBufferHelpers.GetTypedElementSize<T>();
+            GpuBufferHelpers.ValidateCount(data.Length, elementSize);
+            return GpuBufferHelpers.CreateDefaultBuffer(
+                context,
+                data.Length,
+                elementSize,
+                ResourceFlags.None,
+                $"Buffer<{typeof(T).Name}>");
         }
 
-        /// <summary>
-        /// Copies the current GPU contents into a new CPU array.
-        /// </summary>
-        public T[] GetData(ID3D11DeviceContext context)
-            => GpuBufferHelpers.Read<T>(_device, context, Resource, Count, ElementSize);
+        /// <summary>Copies the current GPU contents into a new CPU array.</summary>
+        public T[] GetData(DivisionCommandQueue? queue = null)
+            => GpuBufferHelpers.Read<T>(Context, this, Count, Stride, queue);
 
-        /// <summary>
-        /// Copies the current GPU contents into an existing CPU array.
-        /// </summary>
-        public void GetData(ID3D11DeviceContext context, Span<T> destination)
-            => GpuBufferHelpers.Read<T>(_device, context, Resource, Count, ElementSize, destination);
+        /// <summary>Copies the current GPU contents into an existing CPU array.</summary>
+        public void GetData(Span<T> destination, DivisionCommandQueue? queue = null)
+            => GpuBufferHelpers.Read(Context, this, Count, Stride, destination, queue);
 
-        /// <inheritdoc/>
-        public void Dispose()
-        {
-            Srv?.Dispose();
-            Resource?.Dispose();
-        }
+        /// <summary>Uploads new contents into the buffer.</summary>
+        public void SetData(ReadOnlySpan<T> data, DivisionCommandQueue? queue = null)
+            => GpuBufferHelpers.Write(Context, this, data, Count, queue);
+
+        /// <summary>Uploads new contents into the buffer starting at <paramref name="elementOffset"/>.</summary>
+        public void SetData(int elementOffset, ReadOnlySpan<T> data, DivisionCommandQueue? queue = null)
+            => GpuBufferHelpers.Write(Context, this, data, Count, queue, elementOffset);
     }
 
     /// <summary>
-    /// CPU-side half of <see cref="RWBuffer{T}"/>: owns a typed D3D11 buffer plus UAV
-    /// and SRV views. Translates to HLSL <c>RWBuffer&lt;T&gt;</c> in shader code.
+    /// CPU-side owner of a read-write typed Direct3D 12 buffer. Translates to HLSL
+    /// <c>RWBuffer&lt;T&gt;</c>.
     /// </summary>
-    public sealed partial class RWBuffer<T> : IDisposable where T : unmanaged
+    public sealed partial class RWBuffer<T> : DivisionBufferBase where T : unmanaged
     {
-        private readonly ID3D11Device _device;
-        private readonly int _count;
-
-        /// <summary>
-        /// The underlying D3D11 buffer resource.
-        /// </summary>
-        public ID3D11Buffer Resource { get; }
-
-        /// <summary>
-        /// The unordered-access view used when writing to this buffer.
-        /// </summary>
-        public ID3D11UnorderedAccessView Uav { get; }
-
-        /// <summary>
-        /// The shader-resource view used when reading this buffer in a later pass.
-        /// </summary>
-        public ID3D11ShaderResourceView Srv { get; }
-
-        /// <summary>
-        /// Number of elements in the buffer.
-        /// </summary>
-        public int Count => _count;
-
-        /// <summary>
-        /// Number of elements in the buffer. Shader code also sees this as a
-        /// <c>GetDimensions</c> helper.
-        /// </summary>
-        public int Length => _count;
-
-        /// <summary>
-        /// Size of one element in bytes.
-        /// </summary>
-        public int ElementSize { get; }
-
-        /// <summary>
-        /// Total buffer size in bytes.
-        /// </summary>
-        public long SizeInBytes => (long)Count * ElementSize;
-
-        /// <summary>
-        /// Creates a zero-initialized read-write typed buffer.
-        /// </summary>
-        /// <param name="device">The D3D11 device that owns the buffer.</param>
-        /// <param name="count">Number of elements; must be positive.</param>
-        public RWBuffer(ID3D11Device device, int count)
-            : this(device, new T[Math.Max(1, count)])
+        /// <summary>Creates a zero-initialized read-write typed buffer.</summary>
+        public RWBuffer(DivisionComputeContext context, int count)
+            : base(
+                context,
+                CreateResource(context, count, GpuBufferHelpers.GetTypedElementSize<T>()),
+                count,
+                GpuBufferHelpers.GetTypedElementSize<T>(),
+                DXGIFormatMapper.GetFormat<T>(),
+                structured: false,
+                writable: true)
         {
+            byte[] zeros = new byte[checked(count * Stride)];
+            GpuBufferHelpers.UploadInitialData(context, this, zeros);
         }
 
-        /// <summary>
-        /// Creates a read-write typed buffer and uploads <paramref name="data"/>.
-        /// </summary>
-        /// <param name="device">The D3D11 device that owns the buffer.</param>
-        /// <param name="data">The initial element data. Must not be empty.</param>
-        public RWBuffer(ID3D11Device device, ReadOnlySpan<T> data)
+        /// <summary>Creates a read-write typed buffer and uploads <paramref name="data"/>.</summary>
+        public RWBuffer(DivisionComputeContext context, ReadOnlySpan<T> data)
+            : base(
+                context,
+                CreateResource(context, data),
+                data.Length,
+                GpuBufferHelpers.GetTypedElementSize<T>(),
+                DXGIFormatMapper.GetFormat<T>(),
+                structured: false,
+                writable: true)
         {
-            ArgumentNullException.ThrowIfNull(device);
+            GpuBufferHelpers.UploadInitialData(context, this, MemoryMarshal.AsBytes(data));
+        }
+
+        private static ID3D12Resource CreateResource(DivisionComputeContext context, int count, int elementSize)
+        {
+            GpuBufferHelpers.ValidateCount(count, elementSize);
+            return GpuBufferHelpers.CreateDefaultBuffer(
+                context,
+                count,
+                elementSize,
+                ResourceFlags.AllowUnorderedAccess,
+                $"RWBuffer<{typeof(T).Name}>");
+        }
+
+        private static ID3D12Resource CreateResource(DivisionComputeContext context, ReadOnlySpan<T> data)
+        {
             if (data.IsEmpty)
                 throw new ArgumentException("A GPU buffer must contain at least one element.", nameof(data));
 
-            _device = device;
-            _count = data.Length;
-            ElementSize = GpuBufferHelpers.GetTypedElementSize<T>();
-            Resource = device.CreateBuffer(
-                data,
-                BindFlags.UnorderedAccess | BindFlags.ShaderResource,
-                ResourceUsage.Default,
-                CpuAccessFlags.None,
-                ResourceOptionFlags.None,
-                sizeInBytes: checked((uint)SizeInBytes),
-                structureByteStride: 0);
-
-            Uav = device.CreateUnorderedAccessView(
-                Resource,
-                new UnorderedAccessViewDescription(Resource, DXGIFormatMapper.GetFormat<T>(), 0, (uint)Count));
-            Srv = device.CreateShaderResourceView(
-                Resource,
-                new ShaderResourceViewDescription(Resource, DXGIFormatMapper.GetFormat<T>(), 0, (uint)Count));
+            int elementSize = GpuBufferHelpers.GetTypedElementSize<T>();
+            GpuBufferHelpers.ValidateCount(data.Length, elementSize);
+            return GpuBufferHelpers.CreateDefaultBuffer(
+                context,
+                data.Length,
+                elementSize,
+                ResourceFlags.AllowUnorderedAccess,
+                $"RWBuffer<{typeof(T).Name}>");
         }
 
-        /// <summary>
-        /// Copies the current GPU contents into a new CPU array.
-        /// </summary>
-        public T[] GetData(ID3D11DeviceContext context)
-            => GpuBufferHelpers.Read<T>(_device, context, Resource, Count, ElementSize);
+        /// <summary>Copies the current GPU contents into a new CPU array.</summary>
+        public T[] GetData(DivisionCommandQueue? queue = null)
+            => GpuBufferHelpers.Read<T>(Context, this, Count, Stride, queue);
 
-        /// <summary>
-        /// Copies the current GPU contents into an existing CPU array.
-        /// </summary>
-        public void GetData(ID3D11DeviceContext context, Span<T> destination)
-            => GpuBufferHelpers.Read<T>(_device, context, Resource, Count, ElementSize, destination);
+        /// <summary>Copies the current GPU contents into an existing CPU array.</summary>
+        public void GetData(Span<T> destination, DivisionCommandQueue? queue = null)
+            => GpuBufferHelpers.Read(Context, this, Count, Stride, destination, queue);
 
-        /// <summary>
-        /// Uploads new contents into the buffer. A shorter span updates only the
-        /// leading elements.
-        /// </summary>
-        public void SetData(ID3D11DeviceContext context, ReadOnlySpan<T> data)
-            => GpuBufferHelpers.Write(context, Resource, data, Count);
+        /// <summary>Uploads new contents into the buffer. A shorter span updates the leading elements.</summary>
+        public void SetData(ReadOnlySpan<T> data, DivisionCommandQueue? queue = null)
+            => GpuBufferHelpers.Write(Context, this, data, Count, queue);
 
-        /// <inheritdoc/>
-        public void Dispose()
-        {
-            Srv?.Dispose();
-            Uav?.Dispose();
-            Resource?.Dispose();
-        }
+        /// <summary>Uploads new contents into the buffer starting at <paramref name="elementOffset"/>.</summary>
+        public void SetData(int elementOffset, ReadOnlySpan<T> data, DivisionCommandQueue? queue = null)
+            => GpuBufferHelpers.Write(Context, this, data, Count, queue, elementOffset);
     }
 }

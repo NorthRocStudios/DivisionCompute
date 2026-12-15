@@ -78,6 +78,7 @@ namespace DivisionEngine
             // translator uses reflection instead, which also resolves element
             // structs that are not part of the source project.
             shaderSymbol = semanticModel.GetDeclaredSymbol(shaderStruct);
+            IsWorkGraph = IsWorkGraphStruct(shaderStruct);
 
             List<MethodDeclarationSyntax> kernels = FindAllKernels(shaderStruct);
             List<MethodDeclarationSyntax> inlineFuncs = FindAllInlineFunctions(shaderStruct);
@@ -90,7 +91,7 @@ namespace DivisionEngine
             // as helper definitions before the kernels that call them.
             var kernelDefinitions = new List<string>(kernels.Count);
             foreach (MethodDeclarationSyntax kernel in kernels)
-                kernelDefinitions.Add(TranslateKernelToString(kernel));
+                kernelDefinitions.Add(IsWorkGraph ? TranslateNodeToString(kernel) : TranslateKernelToString(kernel));
 
             hlsl.AppendLine();
 
@@ -158,6 +159,12 @@ namespace DivisionEngine
         public IReadOnlyList<string> KernelNames => kernelNames;
 
         /// <summary>
+        /// True when the translated struct is a work graph. <see cref="KernelNames"/>
+        /// then lists the node shader names.
+        /// </summary>
+        public bool IsWorkGraph { get; private set; }
+
+        /// <summary>
         /// Statements that declare out-arguments get those locals emitted first.
         /// </summary>
         public override void Visit(SyntaxNode? node)
@@ -208,11 +215,12 @@ namespace DivisionEngine
         private List<MethodDeclarationSyntax> FindAllKernels(StructDeclarationSyntax shaderStruct)
         {
             List<MethodDeclarationSyntax> kernels = [];
+            string attributeName = IsWorkGraph ? "Node" : "Kernel";
             foreach (MethodDeclarationSyntax method in shaderStruct.Members.OfType<MethodDeclarationSyntax>())
             {
                 bool hasKernelAttr = method.AttributeLists
                     .SelectMany(list => list.Attributes)
-                    .Any(attr => attr.Name.ToString() == "Kernel");
+                    .Any(attr => IsAttributeNamed(attr, attributeName));
                 if (hasKernelAttr)
                 {
                     kernels.Add(method);
@@ -220,6 +228,39 @@ namespace DivisionEngine
                 }
             }
             return kernels;
+        }
+
+        private static bool IsWorkGraphStruct(StructDeclarationSyntax shaderStruct)
+        {
+            foreach (AttributeListSyntax list in shaderStruct.AttributeLists)
+            {
+                foreach (AttributeSyntax attribute in list.Attributes)
+                {
+                    if (IsAttributeNamed(attribute, "WorkGraph"))
+                        return true;
+                }
+            }
+
+            foreach (MethodDeclarationSyntax method in shaderStruct.Members.OfType<MethodDeclarationSyntax>())
+            {
+                if (method.AttributeLists.SelectMany(list => list.Attributes)
+                    .Any(attribute => IsAttributeNamed(attribute, "Node")))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsAttributeNamed(AttributeSyntax attribute, string name)
+        {
+            string text = attribute.Name.ToString();
+            int dot = text.LastIndexOf('.');
+            if (dot >= 0)
+                text = text[(dot + 1)..];
+
+            return text == name || text == name + "Attribute";
         }
 
         /// <summary>
@@ -299,6 +340,268 @@ namespace DivisionEngine
             hlsl.AppendLine("}");
         }
 
+        private sealed class NodeInfo
+        {
+            public string Launch = "broadcasting";
+            public bool IsProgramEntry;
+            public string? NodeId;
+            public uint NodeIdArrayIndex;
+            public bool HasNodeIdAttribute;
+            public int ThreadsX = 64, ThreadsY = 1, ThreadsZ = 1;
+            public int DispatchX = 1, DispatchY = 1, DispatchZ = 1;
+            public int MaxRecursionDepth;
+        }
+
+        private string TranslateNodeToString(MethodDeclarationSyntax nodeMethod)
+        {
+            string original = hlsl.ToString();
+            int oldIndent = indentLvl;
+
+            hlsl.Clear();
+            indentLvl = 0;
+            TranslateNode(nodeMethod);
+            string result = hlsl.ToString();
+
+            hlsl.Clear();
+            hlsl.Append(original);
+            indentLvl = oldIndent;
+            return result;
+        }
+
+        private void TranslateNode(MethodDeclarationSyntax nodeMethod)
+        {
+            AttributeSyntax? nodeAttribute = FindAttribute(nodeMethod.AttributeLists, "Node");
+            if (nodeAttribute is null)
+                throw new NotSupportedException($"Method '{nodeMethod.Identifier.Text}' is not marked with [Node].");
+
+            if (nodeMethod.Body is null)
+                throw new NotSupportedException($"Node method '{nodeMethod.Identifier.Text}' must use a block body.");
+
+            NodeInfo info = ParseNodeAttribute(nodeAttribute);
+
+            AttributeSyntax? methodNodeId = FindAttribute(nodeMethod.AttributeLists, "NodeId");
+            if (methodNodeId is not null)
+            {
+                (string id, uint index) = ParseNodeIdAttribute(methodNodeId);
+                info.NodeId = id;
+                info.NodeIdArrayIndex = index;
+                info.HasNodeIdAttribute = true;
+            }
+
+            hlsl.AppendLine("[Shader(\"node\")]");
+            hlsl.AppendLine($"[NodeLaunch(\"{info.Launch}\")]");
+
+            if (info.Launch == "broadcasting")
+            {
+                hlsl.AppendLine($"[NodeDispatchGrid({info.DispatchX}, {info.DispatchY}, {info.DispatchZ})]");
+                hlsl.AppendLine($"[NumThreads({info.ThreadsX}, {info.ThreadsY}, {info.ThreadsZ})]");
+            }
+            else if (info.Launch == "coalescing")
+            {
+                hlsl.AppendLine($"[NumThreads({info.ThreadsX}, {info.ThreadsY}, {info.ThreadsZ})]");
+            }
+
+            if (info.MaxRecursionDepth > 0)
+                hlsl.AppendLine($"[NodeMaxRecursionDepth({info.MaxRecursionDepth})]");
+
+            if (info.IsProgramEntry)
+                hlsl.AppendLine("[NodeIsProgramEntry]");
+
+            if (!string.IsNullOrEmpty(info.NodeId))
+            {
+                hlsl.AppendLine(info.HasNodeIdAttribute
+                    ? $"[NodeID(\"{info.NodeId}\", {info.NodeIdArrayIndex})]"
+                    : $"[NodeID(\"{info.NodeId}\")]");
+            }
+
+            var parameters = new List<string>();
+            foreach (ParameterSyntax parameter in nodeMethod.ParameterList.Parameters)
+                parameters.Add(FormatNodeParameter(parameter));
+
+            hlsl.AppendLine($"void {nodeMethod.Identifier.Text}({string.Join(", ", parameters)})");
+            hlsl.AppendLine("{");
+            indentLvl++;
+            foreach (StatementSyntax statement in nodeMethod.Body.Statements)
+                Visit(statement);
+            indentLvl--;
+            hlsl.AppendLine("}");
+        }
+
+        private NodeInfo ParseNodeAttribute(AttributeSyntax attribute)
+        {
+            var info = new NodeInfo();
+            if (attribute.ArgumentList is null)
+                return info;
+
+            foreach (AttributeArgumentSyntax argument in attribute.ArgumentList.Arguments)
+            {
+                if (argument.NameEquals is null)
+                    continue;
+
+                string name = argument.NameEquals.Name.Identifier.Text;
+                Optional<object?> constant = semanticModel.GetConstantValue(argument.Expression);
+
+                switch (name)
+                {
+                    case "Launch":
+                        string launchText = argument.Expression.ToString();
+                        if (launchText.EndsWith("Coalescing", StringComparison.Ordinal))
+                            info.Launch = "coalescing";
+                        else if (launchText.EndsWith("Thread", StringComparison.Ordinal))
+                            info.Launch = "thread";
+                        else
+                            info.Launch = "broadcasting";
+                        break;
+                    case "IsProgramEntry":
+                        info.IsProgramEntry = constant.HasValue && constant.Value is true;
+                        break;
+                    case "NodeId":
+                        info.NodeId = constant.Value as string;
+                        break;
+                    case "ThreadsX":
+                        info.ThreadsX = ToInt(constant);
+                        break;
+                    case "ThreadsY":
+                        info.ThreadsY = ToInt(constant);
+                        break;
+                    case "ThreadsZ":
+                        info.ThreadsZ = ToInt(constant);
+                        break;
+                    case "DispatchX":
+                        info.DispatchX = ToInt(constant);
+                        break;
+                    case "DispatchY":
+                        info.DispatchY = ToInt(constant);
+                        break;
+                    case "DispatchZ":
+                        info.DispatchZ = ToInt(constant);
+                        break;
+                    case "MaxRecursionDepth":
+                        info.MaxRecursionDepth = ToInt(constant);
+                        break;
+                }
+            }
+
+            return info;
+        }
+
+        private string FormatNodeParameter(ParameterSyntax parameter)
+        {
+            ITypeSymbol? parameterType = parameter.Type is null
+                ? null
+                : semanticModel.GetTypeInfo(parameter.Type).Type;
+            string typeName = ConvertType(parameterType);
+
+            AttributeSyntax? systemValue = FindAttribute(parameter.AttributeLists, "SystemValue");
+            if (systemValue is not null)
+                return $"{typeName} {parameter.Identifier.Text} : {ParseSystemValue(systemValue)}";
+
+            ValidateAndTranslateNodeRecordType(parameterType, parameter.Identifier.Text);
+
+            var prefix = new List<string>();
+
+            AttributeSyntax? maxRecords = FindAttribute(parameter.AttributeLists, "MaxRecords");
+            if (maxRecords is not null)
+                prefix.Add($"[MaxRecords({ParseIntArgument(maxRecords)})]");
+
+            AttributeSyntax? nodeId = FindAttribute(parameter.AttributeLists, "NodeId");
+            if (nodeId is not null)
+            {
+                (string id, uint index) = ParseNodeIdAttribute(nodeId);
+                prefix.Add($"[NodeID(\"{id}\", {index})]");
+            }
+
+            AttributeSyntax? arraySize = FindAttribute(parameter.AttributeLists, "NodeArraySize");
+            if (arraySize is not null)
+                prefix.Add($"[NodeArraySize({ParseIntArgument(arraySize)})]");
+
+            string attributes = prefix.Count > 0 ? string.Join(" ", prefix) + " " : string.Empty;
+            return $"{attributes}{typeName} {parameter.Identifier.Text}";
+        }
+
+        private static AttributeSyntax? FindAttribute(SyntaxList<AttributeListSyntax> lists, string name)
+            => lists.SelectMany(list => list.Attributes)
+                .FirstOrDefault(attribute => IsAttributeNamed(attribute, name));
+
+        private int ParseIntArgument(AttributeSyntax attribute)
+        {
+            if (attribute.ArgumentList is null || attribute.ArgumentList.Arguments.Count == 0)
+                throw new NotSupportedException($"[{attribute.Name}] needs an integer argument.");
+
+            ExpressionSyntax expression = attribute.ArgumentList.Arguments[0].Expression;
+            Optional<object?> constant = semanticModel.GetConstantValue(expression);
+            if (!constant.HasValue || constant.Value is null)
+                throw new NotSupportedException($"[{attribute.Name}] argument '{expression}' is not a constant integer.");
+
+            return Convert.ToInt32(constant.Value, System.Globalization.CultureInfo.InvariantCulture);
+        }
+
+        private static int ToInt(Optional<object?> constant)
+            => constant.HasValue && constant.Value is not null
+                ? Convert.ToInt32(constant.Value, System.Globalization.CultureInfo.InvariantCulture)
+                : 0;
+
+        private (string Name, uint ArrayIndex) ParseNodeIdAttribute(AttributeSyntax attribute)
+        {
+            if (attribute.ArgumentList is null || attribute.ArgumentList.Arguments.Count == 0)
+                throw new NotSupportedException("[NodeId] needs a node name.");
+
+            Optional<object?> nameConstant = semanticModel.GetConstantValue(attribute.ArgumentList.Arguments[0].Expression);
+            string name = nameConstant.Value as string
+                ?? throw new NotSupportedException("[NodeId] node name must be a string constant.");
+
+            uint index = 0;
+            if (attribute.ArgumentList.Arguments.Count > 1)
+            {
+                Optional<object?> indexConstant = semanticModel.GetConstantValue(attribute.ArgumentList.Arguments[1].Expression);
+                if (indexConstant.HasValue && indexConstant.Value is not null)
+                    index = Convert.ToUInt32(indexConstant.Value, System.Globalization.CultureInfo.InvariantCulture);
+            }
+
+            return (name, index);
+        }
+
+        private string ParseSystemValue(AttributeSyntax attribute)
+        {
+            if (attribute.ArgumentList is null || attribute.ArgumentList.Arguments.Count == 0)
+                throw new NotSupportedException("[SystemValue] needs a system value.");
+
+            string text = attribute.ArgumentList.Arguments[0].Expression.ToString();
+            if (text.EndsWith("DispatchThreadID", StringComparison.Ordinal)) return "SV_DispatchThreadID";
+            if (text.EndsWith("GroupThreadID", StringComparison.Ordinal)) return "SV_GroupThreadID";
+            if (text.EndsWith("GroupIndex", StringComparison.Ordinal)) return "SV_GroupIndex";
+            if (text.EndsWith("GroupID", StringComparison.Ordinal)) return "SV_GroupID";
+
+            throw new NotSupportedException($"Unsupported system value '{text}'.");
+        }
+
+        private void ValidateAndTranslateNodeRecordType(ITypeSymbol? parameterType, string parameterName)
+        {
+            if (parameterType is not INamedTypeSymbol { IsGenericType: true } named ||
+                !IsNodeIoType(named) ||
+                named.TypeArguments.Length != 1)
+            {
+                return;
+            }
+
+            ITypeSymbol recordType = named.TypeArguments[0];
+            if (recordType is not INamedTypeSymbol recordNamed || recordNamed.TypeKind != TypeKind.Struct ||
+                IsBuiltInSymbolType(recordNamed))
+            {
+                return;
+            }
+
+            if (knownTypes.TryGetValue(recordNamed.Name, out Type? runtimeType))
+            {
+                ShaderStructLayout.ValidateElementType(runtimeType);
+                TranslateRuntimeStructIfNeeded(runtimeType);
+                return;
+            }
+
+            ValidateSymbolElementType(recordNamed, new HashSet<ITypeSymbol>(SymbolEqualityComparer.Default), parameterName);
+            TranslateStructIfNeeded(recordNamed);
+        }
+
         #region StatementVisitors
 
         /// <summary>
@@ -371,8 +674,9 @@ namespace DivisionEngine
         public override void VisitForStatement(ForStatementSyntax node)
         {
             // "[loop]" stops the optimizer from unrolling. Shader loops here are either
-            // data-dependent raymarch loops or nested noise loops; letting fxc unroll
-            // them made compilation of the SDF shader take over ten minutes.
+            // data-dependent raymarch loops or nested noise loops; aggressive unrolling
+            // made compilation of the SDF shader take over ten minutes under FXC and
+            // is rarely worthwhile here.
             WriteIndent();
             hlsl.AppendLine("[loop]");
             WriteIndent();
@@ -594,8 +898,8 @@ namespace DivisionEngine
 
             // HLSL numeric constructors need one argument per component (or a set of
             // vectors that add up to it). The scalar broadcast form float4(x) that
-            // DivisionMath supports does not compile under D3DCompile, so emit the
-            // cast form instead - it broadcasts and evaluates x exactly once.
+            // DivisionMath supports is not uniformly accepted by HLSL compilers, so
+            // emit the cast form instead - it broadcasts and evaluates x exactly once.
             if (arguments.Count == 1 &&
                 GetVectorComponentCount(typeInfo.Type) > 1 &&
                 IsScalarType(semanticModel.GetTypeInfo(arguments[0].Expression).Type))
@@ -673,6 +977,20 @@ namespace DivisionEngine
         {
             IMethodSymbol? methodSymbol = semanticModel.GetSymbolInfo(node).Symbol as IMethodSymbol;
 
+            // Wave/Quad shader intrinsics map one-to-one onto HLSL intrinsics.
+            if (methodSymbol is not null && TryGetIntrinsicName(methodSymbol, out string? intrinsicName))
+            {
+                hlsl.Append(intrinsicName);
+                hlsl.Append('(');
+                for (int i = 0; i < node.ArgumentList.Arguments.Count; i++)
+                {
+                    if (i > 0) hlsl.Append(", ");
+                    AppendArgument(node.ArgumentList.Arguments[i]);
+                }
+                hlsl.Append(')');
+                return;
+            }
+
             // Texture2D extension methods 
             // C#: input.Sample(uv) → HLSL: input.Sample(DivisionDefaultSampler, uv)
             // C#: input.Load(coord) → HLSL: input.Load(int3(coord, 0))
@@ -716,6 +1034,24 @@ namespace DivisionEngine
             {
                 string methodName = memberAccess.Name.Identifier.Text;
                 ExpressionSyntax instance = memberAccess.Expression;
+
+                // Work graph IO objects are real HLSL objects with methods: keep
+                // instance.Method(...) rather than the free-function form used for
+                // translated C# struct methods.
+                if (methodSymbol is not null && IsNodeIoType(methodSymbol.ContainingType))
+                {
+                    Visit(instance);
+                    hlsl.Append('.');
+                    hlsl.Append(methodSymbol.Name);
+                    hlsl.Append('(');
+                    for (int i = 0; i < node.ArgumentList.Arguments.Count; i++)
+                    {
+                        if (i > 0) hlsl.Append(", ");
+                        AppendArgument(node.ArgumentList.Arguments[i]);
+                    }
+                    hlsl.Append(')');
+                    return;
+                }
 
                 if (methodSymbol?.ContainingType?.TypeKind == TypeKind.Struct)
                 {
@@ -1491,10 +1827,10 @@ namespace DivisionEngine
             List<MethodDeclarationSyntax> functions = [];
             foreach (MethodDeclarationSyntax method in shaderStruct.Members.OfType<MethodDeclarationSyntax>())
             {
-                bool hasKernelAttr = method.AttributeLists
+                bool hasEntryAttr = method.AttributeLists
                     .SelectMany(list => list.Attributes)
-                    .Any(attr => attr.Name.ToString() == "Kernel");
-                if (!hasKernelAttr) functions.Add(method);
+                    .Any(attr => IsAttributeNamed(attr, "Kernel") || IsAttributeNamed(attr, "Node"));
+                if (!hasEntryAttr) functions.Add(method);
             }
             return functions;
         }
@@ -1574,6 +1910,12 @@ namespace DivisionEngine
                 return $"float{typeSymbol.Name[^1]}";
             }
 
+            if (IsNodeIoType(typeSymbol) && typeSymbol is INamedTypeSymbol { IsGenericType: true } nodeIoType)
+            {
+                string arguments = string.Join(", ", nodeIoType.TypeArguments.Select(ConvertType));
+                return $"{nodeIoType.Name}<{arguments}>";
+            }
+
             return typeSymbol.SpecialType switch
             {
                 SpecialType.System_Single => "float",
@@ -1598,13 +1940,25 @@ namespace DivisionEngine
         private void CollectFields(StructDeclarationSyntax structDeclaration)
         {
             // Explicit register slots keep resource bindings stable across kernels.
-            // Without them D3DCompiler compacts the slots of resources a kernel does
+            // Without them the compiler can compact the slots of resources a kernel does
             // not use, while the runtime binds by the C# declaration order, so a
             // multi-kernel shader can read the wrong buffer or UAV.
             uint srvSlot = 0, uavSlot = 0;
 
             foreach (FieldDeclarationSyntax field in structDeclaration.Members.OfType<FieldDeclarationSyntax>())
             {
+                AttributeSyntax? groupSharedAttribute = FindAttribute(field.AttributeLists, "GroupShared");
+                if (groupSharedAttribute is not null)
+                {
+                    if (field.Modifiers.Any(modifier => modifier.Text is "static" or "const"))
+                        throw new NotSupportedException(
+                            "GroupShared fields must be instance array fields, for example " +
+                            "[GroupShared(64)] public float[] scratch;.");
+
+                    CollectGroupSharedField(field, groupSharedAttribute);
+                    continue;
+                }
+
                 // const fields are implicitly static in C# but carry no "static"
                 // modifier, so both spellings have to be checked.
                 if (field.Modifiers.Any(modifier => modifier.Text is "static" or "const"))
@@ -1647,6 +2001,39 @@ namespace DivisionEngine
                     if (hlslDeclaration != null) variableDeclarations.Add(hlslDeclaration);
                 }
             }
+        }
+
+        private void CollectGroupSharedField(FieldDeclarationSyntax field, AttributeSyntax groupSharedAttribute)
+        {
+            if (field.Declaration.Variables.Count != 1)
+                throw new NotSupportedException("[GroupShared] supports one array field per declaration.");
+
+            VariableDeclaratorSyntax variable = field.Declaration.Variables[0];
+            string name = variable.Identifier.Text;
+            ShaderStructLayout.ValidateHlslIdentifier(name, $"groupshared field '{name}'");
+
+            if (field.Declaration.Type is not ArrayTypeSyntax arrayType)
+                throw new NotSupportedException(
+                    $"[GroupShared] field '{name}' must be an array, for example " +
+                    $"[GroupShared(64)] public float[] {name};");
+
+            int count = ParseIntArgument(groupSharedAttribute);
+            if (count <= 0)
+                throw new NotSupportedException($"[GroupShared] field '{name}' must have a positive element count.");
+
+            ITypeSymbol? elementType = semanticModel.GetTypeInfo(arrayType.ElementType).Type;
+            if (elementType is null)
+                throw new NotSupportedException($"Could not resolve the element type of groupshared field '{name}'.");
+
+            string hlslType = ConvertType(elementType);
+            if (elementType is INamedTypeSymbol named &&
+                named.TypeKind == TypeKind.Struct &&
+                !IsBuiltInSymbolType(named))
+            {
+                TranslateStructIfNeeded(named);
+            }
+
+            resourceDeclarations.Add($"groupshared {hlslType} {name}[{count}];");
         }
 
         /// <summary>
@@ -1823,7 +2210,7 @@ namespace DivisionEngine
 
                 Type definition = fieldType.GetGenericTypeDefinition();
                 string definitionName = definition.Name;
-                if (definitionName is not ("StructuredBuffer`1" or "RWStructuredBuffer`1"))
+                if (definitionName is not ("StructuredBuffer`1" or "RWStructuredBuffer`1" or "Buffer`1" or "RWBuffer`1"))
                 {
                     return false;
                 }
@@ -1839,7 +2226,7 @@ namespace DivisionEngine
             if (semanticModel.GetSymbolInfo(expression).Symbol is not IFieldSymbol fieldSymbol ||
                 fieldSymbol.Type is not INamedTypeSymbol namedType ||
                 namedType.TypeArguments.Length != 1 ||
-                namedType.Name is not ("StructuredBuffer" or "RWStructuredBuffer"))
+                namedType.Name is not ("StructuredBuffer" or "RWStructuredBuffer" or "Buffer" or "RWBuffer"))
             {
                 return false;
             }
@@ -1858,13 +2245,22 @@ namespace DivisionEngine
             if (bufferLengthHelpers.ContainsKey(fieldName))
                 return;
 
+            bool structured = bufferTypeName.StartsWith("StructuredBuffer", StringComparison.Ordinal) ||
+                              bufferTypeName.StartsWith("RWStructuredBuffer", StringComparison.Ordinal);
+
+            string body = structured
+                ? "    uint count;\n" +
+                  "    uint stride;\n" +
+                  "    buffer.GetDimensions(count, stride);\n" +
+                  "    return (int)count;\n"
+                : "    uint count;\n" +
+                  "    buffer.GetDimensions(count);\n" +
+                  "    return (int)count;\n";
+
             bufferLengthHelpers[fieldName] =
                 $"int {DivisionShaderConstants.BufferLengthHelperPrefix}{fieldName}({bufferTypeName} buffer)\n" +
                 "{\n" +
-                "    uint count;\n" +
-                "    uint stride;\n" +
-                "    buffer.GetDimensions(count, stride);\n" +
-                "    return (int)count;\n" +
+                body +
                 "}\n";
         }
 
@@ -1893,6 +2289,14 @@ namespace DivisionEngine
                 BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
             {
                 AddType(field.FieldType);
+            }
+
+            foreach (MethodInfo method in shaderType.GetMethods(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            {
+                AddType(method.ReturnType);
+                foreach (ParameterInfo parameter in method.GetParameters())
+                    AddType(parameter.ParameterType);
             }
 
             return types;
@@ -2032,6 +2436,7 @@ namespace DivisionEngine
         {
             if (!method.IsStatic) return false;
             if (method.MethodKind != MethodKind.Ordinary) return false;
+            if (TryGetIntrinsicName(method, out _)) return false;
             return IsExternalHelperType(method.ContainingType);
         }
 
@@ -2049,11 +2454,100 @@ namespace DivisionEngine
 
             string? namespaceName = type.ContainingNamespace?.ToDisplayString();
             if (namespaceName is "DivisionEngine.MathLib" && type.Name == "math") return false;
+            if (type.Name is "Wave" or "Quad" &&
+                namespaceName is "DivisionEngine" or "DivisionEngine.Graphics")
+            {
+                return false;
+            }
+            if (type.Name == "Barriers" && namespaceName == "DivisionEngine")
+                return false;
             if (namespaceName is not null && namespaceName.StartsWith("System", StringComparison.Ordinal)) return false;
 
             string? shaderFullName = shaderType?.FullName;
             if (shaderFullName is not null && type.ToDisplayString() == shaderFullName) return false;
 
+            return true;
+        }
+
+        /// <summary>
+        /// True for the work graph input/output wrapper types in
+        /// <c>DivisionEngine.Graphics</c>.
+        /// </summary>
+        private static bool IsNodeIoType(ITypeSymbol? type)
+        {
+            if (type is not INamedTypeSymbol named || named.TypeKind != TypeKind.Class)
+                return false;
+            if (named.ContainingNamespace?.ToDisplayString() != "DivisionEngine.Graphics")
+                return false;
+
+            return named.Name is "NodeOutput" or "NodeOutputArray" or "EmptyNodeOutput" or "EmptyNodeOutputArray"
+                or "ThreadNodeOutputRecords" or "GroupNodeOutputRecords"
+                or "DispatchNodeInputRecord" or "RWDispatchNodeInputRecord"
+                or "ThreadNodeInputRecord" or "RWThreadNodeInputRecord"
+                or "GroupNodeInputRecords" or "RWGroupNodeInputRecords" or "EmptyNodeInput";
+        }
+
+        /// <summary>
+        /// Maps a <c>Wave</c>/<c>Quad</c> helper method to its HLSL intrinsic name.
+        /// </summary>
+        private static bool TryGetIntrinsicName(IMethodSymbol method, out string intrinsicName)
+        {
+            intrinsicName = string.Empty;
+
+            if (!method.IsStatic)
+                return false;
+
+            string? namespaceName = method.ContainingType?.ContainingNamespace?.ToDisplayString();
+            if (namespaceName is not ("DivisionEngine" or "DivisionEngine.Graphics"))
+                return false;
+
+            string? mapped = (method.ContainingType?.Name, method.Name) switch
+            {
+                ("Wave", "GetLaneIndex") => "WaveGetLaneIndex",
+                ("Wave", "GetLaneCount") => "WaveGetLaneCount",
+                ("Wave", "IsFirstLane") => "WaveIsFirstLane",
+                ("Wave", "ActiveSum") => "WaveActiveSum",
+                ("Wave", "ActiveProduct") => "WaveActiveProduct",
+                ("Wave", "ActiveMin") => "WaveActiveMin",
+                ("Wave", "ActiveMax") => "WaveActiveMax",
+                ("Wave", "ActiveBitAnd") => "WaveActiveBitAnd",
+                ("Wave", "ActiveBitOr") => "WaveActiveBitOr",
+                ("Wave", "ActiveBitXor") => "WaveActiveBitXor",
+                ("Wave", "ActiveCountBits") => "WaveActiveCountBits",
+                ("Wave", "ActiveAllTrue") => "WaveActiveAllTrue",
+                ("Wave", "ActiveAnyTrue") => "WaveActiveAnyTrue",
+                ("Wave", "ActiveBallot") => "WaveActiveBallot",
+                ("Wave", "PrefixSum") => "WavePrefixSum",
+                ("Wave", "PrefixProduct") => "WavePrefixProduct",
+                ("Wave", "PrefixCountBits") => "WavePrefixCountBits",
+                ("Wave", "ReadLaneAt") => "WaveReadLaneAt",
+                ("Wave", "ReadLaneFirst") => "WaveReadLaneFirst",
+                ("Wave", "Match") => "WaveMatch",
+                ("Wave", "MultiPrefixSum") => "WaveMultiPrefixSum",
+                ("Wave", "MultiPrefixProduct") => "WaveMultiPrefixProduct",
+                ("Wave", "MultiPrefixCountBits") => "WaveMultiPrefixCountBits",
+                ("Wave", "MultiPrefixBitAnd") => "WaveMultiPrefixBitAnd",
+                ("Wave", "MultiPrefixBitOr") => "WaveMultiPrefixBitOr",
+                ("Wave", "MultiPrefixBitXor") => "WaveMultiPrefixBitXor",
+                ("Quad", "ReadLaneAt") => "QuadReadLaneAt",
+                ("Quad", "ReadAcrossX") => "QuadReadAcrossX",
+                ("Quad", "ReadAcrossY") => "QuadReadAcrossY",
+                ("Quad", "ReadAcrossDiagonal") => "QuadReadAcrossDiagonal",
+                ("Quad", "Any") => "QuadAny",
+                ("Quad", "All") => "QuadAll",
+                ("Barriers", "GroupMemoryBarrierWithGroupSync") => "GroupMemoryBarrierWithGroupSync",
+                ("Barriers", "DeviceMemoryBarrierWithGroupSync") => "DeviceMemoryBarrierWithGroupSync",
+                ("Barriers", "AllMemoryBarrierWithGroupSync") => "AllMemoryBarrierWithGroupSync",
+                ("Barriers", "GroupMemoryBarrier") => "GroupMemoryBarrier",
+                ("Barriers", "DeviceMemoryBarrier") => "DeviceMemoryBarrier",
+                ("Barriers", "AllMemoryBarrier") => "AllMemoryBarrier",
+                _ => null,
+            };
+
+            if (mapped is null)
+                return false;
+
+            intrinsicName = mapped;
             return true;
         }
 

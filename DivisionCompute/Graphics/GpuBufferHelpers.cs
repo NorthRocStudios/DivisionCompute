@@ -5,41 +5,34 @@
 // of the DivisionCompute License. See the LICENSE.txt file in the
 // project root for full license terms.
 //
-using Vortice.Direct3D11;
+using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Vortice.Direct3D12;
 
 namespace DivisionEngine.Graphics
 {
     /// <summary>
-    /// Shared validation, upload, and readback plumbing for the typed GPU buffer
-    /// wrappers.
+    /// Shared validation, upload and readback plumbing for GPU buffers.
     /// </summary>
     internal static class GpuBufferHelpers
     {
-        /// <summary>
-        /// Validates the element layout and returns its stride in bytes.
-        /// </summary>
-        public static int GetStride<T>() where T : unmanaged
+        internal static int GetStride<T>() where T : unmanaged
         {
             int stride = ShaderStructLayout.GetStride<T>();
             if (stride <= 0 || stride > 2048 || stride % 4 != 0)
                 throw new NotSupportedException(
-                    $"Type '{typeof(T).Name}' has a {stride}-byte stride. D3D11 structured-buffer strides must be a positive multiple of 4 and at most 2048 bytes.");
+                    $"Type '{typeof(T).Name}' has a {stride}-byte stride. Structured-buffer strides must be a positive multiple of 4 and at most 2048 bytes.");
             return stride;
         }
 
-        /// <summary>
-        /// Validates that a type has a typed DXGI format and returns its element size.
-        /// </summary>
-        public static int GetTypedElementSize<T>() where T : unmanaged
+        internal static int GetTypedElementSize<T>() where T : unmanaged
         {
             _ = DXGIFormatMapper.GetFormat<T>();
-            return System.Runtime.CompilerServices.Unsafe.SizeOf<T>();
+            return Unsafe.SizeOf<T>();
         }
 
-        /// <summary>
-        /// Validates an element count and its total byte size.
-        /// </summary>
-        public static void ValidateCount(int count, int stride)
+        internal static void ValidateCount(int count, int stride)
         {
             if (count <= 0)
                 throw new ArgumentOutOfRangeException(nameof(count), count, "A GPU buffer must contain at least one element.");
@@ -47,96 +40,186 @@ namespace DivisionEngine.Graphics
             long sizeInBytes = (long)count * stride;
             if (sizeInBytes > uint.MaxValue)
                 throw new ArgumentOutOfRangeException(
-                    nameof(count), count, $"The buffer would be {sizeInBytes} bytes, which exceeds the D3D11 buffer size limit.");
+                    nameof(count), count, $"The buffer would be {sizeInBytes} bytes, which exceeds the supported buffer size limit.");
+        }
+
+        internal static ID3D12Resource CreateDefaultBuffer(
+            DivisionComputeContext context,
+            int count,
+            int stride,
+            ResourceFlags flags,
+            string name)
+        {
+            ulong sizeInBytes = (ulong)count * (ulong)stride;
+            ResourceDescription description = DivisionD3D12Helpers.BufferDescription(sizeInBytes, flags);
+
+            ID3D12Resource resource = context.Device.CreateCommittedResource(
+                new HeapProperties(HeapType.Default),
+                HeapFlags.None,
+                description,
+                ResourceStates.Common,
+                null);
+
+            resource.Name = name;
+            return resource;
         }
 
         /// <summary>
-        /// Copies a GPU buffer into a new CPU array.
+        /// Uploads initial bytes into a newly created default-heap resource. The
+        /// resource is left in the copy-destination state; the next shader use
+        /// transitions it as needed.
         /// </summary>
-        public static T[] Read<T>(
-            ID3D11Device device,
-            ID3D11DeviceContext context,
-            ID3D11Buffer buffer,
+        internal static void UploadInitialData(
+            DivisionComputeContext context,
+            DivisionGpuResource target,
+            ReadOnlySpan<byte> data)
+        {
+            if (data.IsEmpty)
+                return;
+
+            if ((ulong)data.Length > (ulong)target.SizeInBytes)
+                throw new ArgumentException("The initial data is larger than the target resource.", nameof(data));
+
+            lock (context.SyncRoot)
+            {
+                ulong uploadOffset = context.UploadAllocator.Allocate(data.Length, 256);
+                context.UploadAllocator.Write(uploadOffset, data);
+
+                using DivisionCommandList list = context.DirectQueue.CreateCommandList();
+                target.Transition(list, ResourceStates.CopyDest);
+                list.Native.CopyBufferRegion(
+                    target.Resource,
+                    0,
+                    context.UploadAllocator.Resource,
+                    uploadOffset,
+                    (ulong)data.Length);
+                list.Submit();
+            }
+        }
+
+        internal static T[] Read<T>(
+            DivisionComputeContext context,
+            DivisionGpuResource resource,
             int count,
-            int stride) where T : unmanaged
+            int stride,
+            DivisionCommandQueue? queue = null) where T : unmanaged
         {
             var result = new T[count];
-            Read(device, context, buffer, count, stride, result);
+            Read(context, resource, count, stride, result, queue);
             return result;
         }
 
-        /// <summary>
-        /// Copies a GPU buffer into an existing CPU buffer, so a caller that reads
-        /// back every frame can reuse its array instead of allocating.
-        /// </summary>
-        public static void Read<T>(
-            ID3D11Device device,
-            ID3D11DeviceContext context,
-            ID3D11Buffer buffer,
+        internal static void Read<T>(
+            DivisionComputeContext context,
+            DivisionGpuResource resource,
             int count,
             int stride,
-            Span<T> destination) where T : unmanaged
+            Span<T> destination,
+            DivisionCommandQueue? queue = null) where T : unmanaged
         {
-            ArgumentNullException.ThrowIfNull(device);
-            ArgumentNullException.ThrowIfNull(context);
-            ArgumentNullException.ThrowIfNull(buffer);
             ValidateCount(count, stride);
-
             if (destination.Length < count)
                 throw new ArgumentException(
                     $"The destination has {destination.Length} elements but the buffer has {count}.",
                     nameof(destination));
 
-            uint sizeInBytes = checked((uint)((long)count * stride));
-            using ID3D11Buffer staging = device.CreateBuffer(
-                sizeInBytes,
-                BindFlags.None,
-                ResourceUsage.Staging,
-                CpuAccessFlags.Read);
+            if (resource.ReservationOwner is not null)
+                throw new InvalidOperationException(
+                    $"Cannot read GPU buffer '{resource.Name}' while it is used by an open command list.");
 
-            context.CopyResource(staging, buffer);
-            MappedSubresource mapped = context.Map(staging, 0, MapMode.Read, MapFlags.None);
-            try
+            ulong sizeInBytes = (ulong)count * (ulong)stride;
+            DivisionCommandQueue readbackQueue = queue ?? context.DirectQueue;
+
+            lock (context.SyncRoot)
             {
-                unsafe
+                DivisionCommandQueue? producer = resource.ProducerQueue;
+                if (producer is not null && resource.ProducerFenceValue > 0)
+                    producer.WaitForFenceValue(resource.ProducerFenceValue);
+
+                using ID3D12Resource readback = context.Device.CreateCommittedResource(
+                    new HeapProperties(HeapType.Readback),
+                    HeapFlags.None,
+                    DivisionD3D12Helpers.BufferDescription(sizeInBytes, ResourceFlags.None),
+                    ResourceStates.CopyDest,
+                    null);
+                readback.Name = "DivisionCompute.Readback";
+
+                using (DivisionCommandList list = readbackQueue.CreateCommandList())
                 {
-                    fixed (T* destinationPointer = destination)
+                    resource.Transition(list, ResourceStates.CopySource);
+                    list.Native.CopyBufferRegion(readback, 0, resource.Resource, 0, sizeInBytes);
+                    list.Submit();
+                }
+
+                readbackQueue.WaitIdle();
+
+                Span<byte> mapped = readback.Map<byte>(0, checked((int)sizeInBytes));
+                try
+                {
+                    unsafe
                     {
-                        System.Buffer.MemoryCopy(
-                            mapped.DataPointer.ToPointer(),
-                            destinationPointer,
-                            (long)destination.Length * System.Runtime.CompilerServices.Unsafe.SizeOf<T>(),
-                            sizeInBytes);
+                        fixed (T* destinationPointer = destination)
+                        {
+                            System.Buffer.MemoryCopy(
+                                Unsafe.AsPointer(ref MemoryMarshal.GetReference(mapped)),
+                                destinationPointer,
+                                (long)destination.Length * Unsafe.SizeOf<T>(),
+                                (long)sizeInBytes);
+                        }
                     }
                 }
-            }
-            finally
-            {
-                context.Unmap(staging, 0);
+                finally
+                {
+                    readback.Unmap(0, null);
+                }
             }
         }
 
-        /// <summary>
-        /// Uploads CPU data into the start of a GPU buffer.
-        /// </summary>
-        public static void Write<T>(
-            ID3D11DeviceContext context,
-            ID3D11Buffer buffer,
+        internal static void Write<T>(
+            DivisionComputeContext context,
+            DivisionGpuResource resource,
             ReadOnlySpan<T> data,
-            int count) where T : unmanaged
+            int count,
+            DivisionCommandQueue? queue = null,
+            int elementOffset = 0) where T : unmanaged
         {
-            ArgumentNullException.ThrowIfNull(context);
-            ArgumentNullException.ThrowIfNull(buffer);
+            if (elementOffset < 0 || elementOffset > count)
+                throw new ArgumentOutOfRangeException(nameof(elementOffset), "The element offset is outside the buffer.");
 
-            if (data.Length > count)
+            if (data.Length > count - elementOffset)
                 throw new ArgumentException(
-                    $"The source contains {data.Length} elements but the buffer only has {count}.",
+                    $"The source contains {data.Length} elements but the buffer only has {count - elementOffset} " +
+                    $"elements available from offset {elementOffset}.",
                     nameof(data));
 
             if (data.IsEmpty)
                 return;
 
-            context.UpdateSubresource(data, buffer);
+            if (resource.ReservationOwner is not null)
+                throw new InvalidOperationException(
+                    $"Cannot update GPU buffer '{resource.Name}' while it is used by an open command list.");
+
+            int stride = (int)((long)resource.SizeInBytes / Math.Max(1, count));
+            ulong byteCount = (ulong)data.Length * (ulong)stride;
+            ulong destinationOffset = (ulong)elementOffset * (ulong)stride;
+            ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(data);
+            DivisionCommandQueue uploadQueue = queue ?? context.DirectQueue;
+
+            lock (context.SyncRoot)
+            {
+                ulong uploadOffset = context.UploadAllocator.Allocate(bytes.Length, 256);
+                context.UploadAllocator.Write(uploadOffset, bytes);
+
+                using DivisionCommandList list = uploadQueue.CreateCommandList();
+                resource.Transition(list, ResourceStates.CopyDest);
+                list.Native.CopyBufferRegion(
+                    resource.Resource,
+                    destinationOffset,
+                    context.UploadAllocator.Resource,
+                    uploadOffset,
+                    byteCount);
+                list.Submit();
+            }
         }
     }
 }

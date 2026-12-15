@@ -67,7 +67,7 @@ namespace DivisionEngine
     /// <para>
     /// The thread-group size specified by this attribute is emitted as the
     /// <c>[numthreads(x, y, z)]</c> attribute above the HLSL entry point and is
-    /// read back at dispatch time so <see cref="DivisionShader.Dispatch"/> can
+    /// read back at dispatch time so <see cref="DivisionShader.Dispatch(int, uint, uint, uint)"/> can
     /// compute total thread counts.
     /// </para>
     /// </remarks>
@@ -186,5 +186,157 @@ namespace DivisionEngine
         /// Structured buffer: <c>StructuredBuffer&lt;T&gt;</c> / <c>RWStructuredBuffer&lt;T&gt;</c>.
         /// </summary>
         StructuredBuffer,
+    }
+
+    /// <summary>
+    /// The launch mode of a work graph node.
+    /// </summary>
+    public enum NodeLaunchType
+    {
+        /// <summary>One dispatch grid of thread groups per input record.</summary>
+        Broadcasting,
+        /// <summary>One thread group per one or more coalesced input records.</summary>
+        Coalescing,
+        /// <summary>One thread per input record.</summary>
+        Thread,
+    }
+
+    /// <summary>
+    /// Marks a struct as a work graph: methods decorated with <see cref="NodeAttribute"/>
+    /// become node shaders compiled into one DXIL library.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Struct)]
+    public class WorkGraphAttribute([CallerFilePath] string sourceFilePath = "") : Attribute
+    {
+        /// <summary>Source file path, populated automatically by the compiler.</summary>
+        public string SourceFilePath { get; set; } = sourceFilePath;
+
+        /// <summary>Set false to always translate this work graph at runtime.</summary>
+        public bool GenerateDescriptor { get; set; } = true;
+    }
+
+    /// <summary>
+    /// Marks a method inside a <see cref="WorkGraphAttribute"/> struct as a work graph node.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Method)]
+    public class NodeAttribute : Attribute
+    {
+        /// <summary>Launch mode. Defaults to <see cref="NodeLaunchType.Broadcasting"/>.</summary>
+        public NodeLaunchType Launch { get; set; } = NodeLaunchType.Broadcasting;
+
+        /// <summary>Emits <c>[NodeIsProgramEntry]</c> so the node can be launched from a command list.</summary>
+        public bool IsProgramEntry { get; set; }
+
+        /// <summary>Optional node name. Defaults to the C# method name.</summary>
+        public string? NodeId { get; set; }
+
+        /// <summary>Thread group X size for broadcasting/coalescing nodes.</summary>
+        public int ThreadsX { get; set; } = 64;
+        /// <summary>Thread group Y size for broadcasting/coalescing nodes.</summary>
+        public int ThreadsY { get; set; } = 1;
+        /// <summary>Thread group Z size for broadcasting/coalescing nodes.</summary>
+        public int ThreadsZ { get; set; } = 1;
+
+        /// <summary>Fixed dispatch grid X size for broadcasting nodes.</summary>
+        public int DispatchX { get; set; } = 1;
+        /// <summary>Fixed dispatch grid Y size for broadcasting nodes.</summary>
+        public int DispatchY { get; set; } = 1;
+        /// <summary>Fixed dispatch grid Z size for broadcasting nodes.</summary>
+        public int DispatchZ { get; set; } = 1;
+
+        /// <summary>Emits <c>[NodeMaxRecursionDepth(n)]</c> when greater than zero.</summary>
+        public int MaxRecursionDepth { get; set; }
+    }
+
+    /// <summary>
+    /// Marks a work-graph IO parameter with <c>[MaxRecords(count)]</c>.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Parameter)]
+    public sealed class MaxRecordsAttribute : Attribute
+    {
+        /// <summary>Creates the attribute with the given record budget.</summary>
+        public MaxRecordsAttribute(int count) => Count = count;
+
+        /// <summary>The maximum number of records.</summary>
+        public int Count { get; }
+    }
+
+    /// <summary>
+    /// Sets the HLSL <c>[NodeArraySize(count)]</c> on a node output array parameter.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Parameter)]
+    public sealed class NodeArraySizeAttribute : Attribute
+    {
+        /// <summary>Creates the attribute with the array length.</summary>
+        public NodeArraySizeAttribute(int count) => Count = count;
+
+        /// <summary>Number of output nodes in the array.</summary>
+        public int Count { get; }
+    }
+
+    /// <summary>
+    /// Overrides the HLSL node name of a node method or output parameter.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Method | AttributeTargets.Parameter)]
+    public sealed class NodeIdAttribute : Attribute
+    {
+        /// <summary>Creates the attribute with a node name.</summary>
+        public NodeIdAttribute(string name) => Name = name;
+
+        /// <summary>Creates the attribute with a node name and array index.</summary>
+        public NodeIdAttribute(string name, uint arrayIndex)
+        {
+            Name = name;
+            ArrayIndex = arrayIndex;
+        }
+
+        /// <summary>The HLSL node name.</summary>
+        public string Name { get; }
+
+        /// <summary>The node array index.</summary>
+        public uint ArrayIndex { get; }
+    }
+
+    /// <summary>
+    /// Declares a module-scope <c>groupshared</c> array on a shader struct.
+    /// </summary>
+    /// <remarks>
+    /// Apply it to a C# array field: <c>[GroupShared(64)] public float[] scratch;</c>
+    /// becomes <c>groupshared float scratch[64];</c>. The field is not a uniform.
+    /// </remarks>
+    [AttributeUsage(AttributeTargets.Field)]
+    public sealed class GroupSharedAttribute : Attribute
+    {
+        /// <summary>Creates the attribute with the array length.</summary>
+        public GroupSharedAttribute(int count) => Count = count;
+
+        /// <summary>Number of elements in the groupshared array.</summary>
+        public int Count { get; }
+    }
+
+    /// <summary>System values a work graph node parameter can receive.</summary>
+    public enum NodeSystemValue
+    {
+        /// <summary><c>SV_DispatchThreadID</c>.</summary>
+        DispatchThreadID,
+        /// <summary><c>SV_GroupThreadID</c>.</summary>
+        GroupThreadID,
+        /// <summary><c>SV_GroupIndex</c>.</summary>
+        GroupIndex,
+        /// <summary><c>SV_GroupID</c>.</summary>
+        GroupID,
+    }
+
+    /// <summary>
+    /// Declares a work graph node method parameter as an HLSL system value.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Parameter)]
+    public sealed class SystemValueAttribute : Attribute
+    {
+        /// <summary>Creates the attribute with the system value.</summary>
+        public SystemValueAttribute(NodeSystemValue value) => Value = value;
+
+        /// <summary>The system value.</summary>
+        public NodeSystemValue Value { get; }
     }
 }

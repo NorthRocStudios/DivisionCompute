@@ -6,24 +6,22 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>DivisionCompute.Tests</AssemblyName>
+    <RootNamespace>DivisionCompute.Tests</RootNamespace>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="NorthRoc.DivisionMath" Version="0.3.1" />
-    <PackageReference Include="Vortice.D3DCompiler" Version="3.8.3" />
-    <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+    <PackageReference Include="Vortice.Direct3D12" Version="3.8.3" />
+    <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\DivisionCompute\DivisionCompute.csproj" />
-    <!--
-      EnableDivisionShaderGenerator=false builds the same test suite without the
-      source generator, which is how the runtime-translation fallback is verified.
-    -->
     <ProjectReference Include="..\DivisionCompute.SourceGenerators\DivisionCompute.SourceGenerators.csproj"
                       OutputItemType="Analyzer"
-                      ReferenceOutputAssembly="false"
-                      Condition="'$(EnableDivisionShaderGenerator)' != 'false'" />
+                      ReferenceOutputAssembly="false" />
   </ItemGroup>
 
 </Project>

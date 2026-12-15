@@ -5,186 +5,122 @@
 // of the DivisionCompute License. See the LICENSE.txt file in the
 // project root for full license terms.
 //
+using System;
 using System.Runtime.CompilerServices;
-using Vortice.Direct3D;
-using Vortice.Direct3D11;
+using System.Runtime.InteropServices;
+using Vortice.Direct3D12;
 using Vortice.DXGI;
 
 namespace DivisionEngine.Graphics
 {
     /// <summary>
-    /// Shared allocation, upload, and readback plumbing for <see cref="Texture3D{T}"/>
-    /// and <see cref="RWTexture3D{T}"/>.
+    /// Allocation, upload and readback plumbing for 3D textures.
     /// </summary>
     internal static class GpuTexture3DHelpers
     {
-        public static Format GetFormat<T>() where T : unmanaged
-            => DXGIFormatMapper.GetFormat<T>();
+        internal const int MaximumSize = 2048;
 
-        public static int GetElementSize<T>() where T : unmanaged
-            => Unsafe.SizeOf<T>();
+        internal static Format GetFormat<T>() where T : unmanaged => DXGIFormatMapper.GetFormat<T>();
 
-        public static void ValidateSize(int width, int height, int depth)
+        internal static int GetElementSize<T>() where T : unmanaged => Unsafe.SizeOf<T>();
+
+        internal static void ValidateSize(int width, int height, int depth)
         {
-            if (width <= 0 || width > ID3D11Resource.MaximumTexture3DSize)
+            if (width <= 0 || width > MaximumSize)
                 throw new ArgumentOutOfRangeException(
-                    nameof(width), width, $"Texture width must be between 1 and {ID3D11Resource.MaximumTexture3DSize}.");
+                    nameof(width), width, $"Texture width must be between 1 and {MaximumSize}.");
 
-            if (height <= 0 || height > ID3D11Resource.MaximumTexture3DSize)
+            if (height <= 0 || height > MaximumSize)
                 throw new ArgumentOutOfRangeException(
-                    nameof(height), height, $"Texture height must be between 1 and {ID3D11Resource.MaximumTexture3DSize}.");
+                    nameof(height), height, $"Texture height must be between 1 and {MaximumSize}.");
 
-            if (depth <= 0 || depth > ID3D11Resource.MaximumTexture3DSize)
+            if (depth <= 0 || depth > MaximumSize)
                 throw new ArgumentOutOfRangeException(
-                    nameof(depth), depth, $"Texture depth must be between 1 and {ID3D11Resource.MaximumTexture3DSize}.");
+                    nameof(depth), depth, $"Texture depth must be between 1 and {MaximumSize}.");
 
             if ((long)width * height * depth > int.MaxValue)
                 throw new ArgumentOutOfRangeException(
                     nameof(width), width, "The texture has too many voxels for a single CPU array.");
         }
 
-        public static ID3D11Texture3D CreateTexture(
-            ID3D11Device device,
+        internal static ID3D12Resource CreateTexture(
+            DivisionComputeContext context,
             int width,
             int height,
             int depth,
             Format format,
-            bool writable)
+            bool writable,
+            string name)
         {
-            var description = new Texture3DDescription(
+            ResourceDescription description = DivisionD3D12Helpers.Texture3DDescription(
+                width,
+                height,
+                depth,
                 format,
-                (uint)width,
-                (uint)height,
-                (uint)depth,
-                mipLevels: 1,
-                bindFlags: writable
-                    ? BindFlags.UnorderedAccess | BindFlags.ShaderResource
-                    : BindFlags.ShaderResource,
-                usage: ResourceUsage.Default,
-                cpuAccessFlags: CpuAccessFlags.None,
-                miscFlags: ResourceOptionFlags.None);
+                writable ? ResourceFlags.AllowUnorderedAccess : ResourceFlags.None);
 
-            return device.CreateTexture3D(description);
+            ID3D12Resource resource = context.Device.CreateCommittedResource(
+                new HeapProperties(HeapType.Default),
+                HeapFlags.None,
+                description,
+                ResourceStates.Common,
+                null);
+
+            resource.Name = name;
+            return resource;
         }
 
-        public static ID3D11ShaderResourceView CreateSrv(
-            ID3D11Device device,
-            ID3D11Texture3D texture,
-            Format format)
-            => device.CreateShaderResourceView(texture, new ShaderResourceViewDescription
-            {
-                Format = format,
-                ViewDimension = ShaderResourceViewDimension.Texture3D,
-                Texture3D = new Texture3DShaderResourceView
-                {
-                    MipLevels = 1,
-                    MostDetailedMip = 0,
-                },
-            });
-
-        public static ID3D11UnorderedAccessView CreateUav(
-            ID3D11Device device,
-            ID3D11Texture3D texture,
+        internal static T[] Read<T>(
+            DivisionComputeContext context,
+            DivisionGpuResource texture,
+            int width,
+            int height,
+            int depth,
             Format format,
-            int depth)
-            => device.CreateUnorderedAccessView(texture, new UnorderedAccessViewDescription
-            {
-                Format = format,
-                ViewDimension = UnorderedAccessViewDimension.Texture3D,
-                Texture3D = new Texture3DUnorderedAccessView
-                {
-                    MipSlice = 0,
-                    FirstWSlice = 0,
-                    WSize = (uint)depth,
-                },
-            });
+            DivisionCommandQueue? queue = null) where T : unmanaged
+            => GpuTextureHelpers.Read<T>(context, texture, width, height, depth, format, Unsafe.SizeOf<T>(), queue);
 
-        public static T[] Read<T>(
-            ID3D11Device device,
-            ID3D11DeviceContext context,
-            ID3D11Texture3D texture,
+        internal static void Read<T>(
+            DivisionComputeContext context,
+            DivisionGpuResource texture,
             int width,
             int height,
             int depth,
-            Format format) where T : unmanaged
-        {
-            ArgumentNullException.ThrowIfNull(device);
-            ArgumentNullException.ThrowIfNull(context);
-            ArgumentNullException.ThrowIfNull(texture);
-            ValidateSize(width, height, depth);
+            Format format,
+            Span<T> destination,
+            DivisionCommandQueue? queue = null) where T : unmanaged
+            => GpuTextureHelpers.Read<T>(context, texture, width, height, depth, format, Unsafe.SizeOf<T>(), destination, queue);
 
-            var stagingDescription = new Texture3DDescription(
-                format,
-                (uint)width,
-                (uint)height,
-                (uint)depth,
-                mipLevels: 1,
-                bindFlags: BindFlags.None,
-                usage: ResourceUsage.Staging,
-                cpuAccessFlags: CpuAccessFlags.Read,
-                miscFlags: ResourceOptionFlags.None);
-
-            using ID3D11Texture3D staging = device.CreateTexture3D(stagingDescription);
-            context.CopyResource(staging, texture);
-
-            MappedSubresource mapped = context.Map(staging, 0, MapMode.Read, Vortice.Direct3D11.MapFlags.None);
-            try
-            {
-                int elementSize = GetElementSize<T>();
-                int rowBytes = checked(width * elementSize);
-                var result = new T[checked(width * height * depth)];
-
-                unsafe
-                {
-                    byte* source = (byte*)mapped.DataPointer;
-                    for (int z = 0; z < depth; z++)
-                    {
-                        byte* sourceSlice = source + (long)z * mapped.DepthPitch;
-                        int sliceOffset = z * height * width;
-
-                        for (int y = 0; y < height; y++)
-                        {
-                            fixed (T* destination = &result[sliceOffset + y * width])
-                            {
-                                System.Buffer.MemoryCopy(
-                                    sourceSlice + (long)y * mapped.RowPitch,
-                                    destination,
-                                    rowBytes,
-                                    rowBytes);
-                            }
-                        }
-                    }
-                }
-
-                return result;
-            }
-            finally
-            {
-                context.Unmap(staging, 0);
-            }
-        }
-
-        public static void Write<T>(
-            ID3D11DeviceContext context,
-            ID3D11Texture3D texture,
+        internal static void Write<T>(
+            DivisionComputeContext context,
+            DivisionGpuResource texture,
             int width,
             int height,
             int depth,
-            ReadOnlySpan<T> data) where T : unmanaged
+            ReadOnlySpan<T> data,
+            DivisionCommandQueue? queue = null) where T : unmanaged
         {
-            ArgumentNullException.ThrowIfNull(context);
-            ArgumentNullException.ThrowIfNull(texture);
             ValidateSize(width, height, depth);
-
             int expected = checked(width * height * depth);
             if (data.Length != expected)
                 throw new ArgumentException(
                     $"The source contains {data.Length} voxels but the texture requires {expected}.",
                     nameof(data));
 
-            int rowBytes = checked(width * GetElementSize<T>());
-            uint depthBytes = checked((uint)((long)rowBytes * height));
-            context.UpdateSubresource(data, texture, 0, (uint)rowBytes, depthBytes);
+            Format format = texture is DivisionTextureBase typed
+                ? typed.Format
+                : throw new InvalidOperationException("Not a texture.");
+
+            GpuTextureHelpers.Upload(
+                context,
+                texture,
+                width,
+                height,
+                depth,
+                format,
+                Unsafe.SizeOf<T>(),
+                MemoryMarshal.AsBytes(data),
+                queue);
         }
     }
 }

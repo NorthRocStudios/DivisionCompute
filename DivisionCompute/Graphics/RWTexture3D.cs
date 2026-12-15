@@ -5,113 +5,50 @@
 // of the DivisionCompute License. See the LICENSE.txt file in the
 // project root for full license terms.
 //
-using Vortice.Direct3D11;
+using System;
+using Vortice.Direct3D12;
 using Vortice.DXGI;
 
 namespace DivisionEngine.Graphics
 {
     /// <summary>
-    /// CPU-side half of <see cref="RWTexture3D{T}"/>: owns a D3D11 3D texture plus
-    /// UAV and SRV views.
+    /// CPU-side owner of a read-write Direct3D 12 3D texture.
     /// </summary>
-    public sealed partial class RWTexture3D<T> : IDisposable where T : unmanaged
+    public sealed partial class RWTexture3D<T> : DivisionTextureBase where T : unmanaged
     {
-        private readonly ID3D11Device _device;
-
-        /// <summary>
-        /// The underlying D3D11 texture resource.
-        /// </summary>
-        public ID3D11Texture3D Texture { get; }
-
-        /// <summary>
-        /// The unordered-access view used when writing to this texture.
-        /// </summary>
-        public ID3D11UnorderedAccessView Uav { get; }
-
-        /// <summary>
-        /// The shader-resource view used when reading this texture in a later pass.
-        /// </summary>
-        public ID3D11ShaderResourceView Srv { get; }
-
-        /// <summary>
-        /// Width in voxels.
-        /// </summary>
-        public int Width { get; }
-
-        /// <summary>
-        /// Height in voxels.
-        /// </summary>
-        public int Height { get; }
-
-        /// <summary>
-        /// Depth in voxels.
-        /// </summary>
-        public int Depth { get; }
-
-        /// <summary>
-        /// The DXGI format of the texture and its views.
-        /// </summary>
-        public Format Format { get; }
-
-        /// <summary>
-        /// Size of one voxel in bytes.
-        /// </summary>
-        public int ElementSize { get; }
-
-        /// <summary>
-        /// Total texture size in bytes.
-        /// </summary>
-        public long SizeInBytes => (long)Width * Height * Depth * ElementSize;
-
-        /// <summary>
-        /// Creates a read-write 3D texture using the DXGI format that matches
-        /// <typeparamref name="T"/>.
-        /// </summary>
-        public RWTexture3D(ID3D11Device device, int width, int height, int depth)
-            : this(device, width, height, depth, GpuTexture3DHelpers.GetFormat<T>())
+        internal RWTexture3D(DivisionComputeContext context, int width, int height, int depth, Format format)
+            : base(
+                context,
+                CreateResource(context, width, height, depth, format),
+                ResourceStates.Common,
+                width,
+                height,
+                depth,
+                format,
+                GpuTexture3DHelpers.GetElementSize<T>(),
+                writable: true)
         {
         }
 
-        /// <summary>
-        /// Creates a read-write 3D texture with an explicit DXGI format.
-        /// </summary>
-        public RWTexture3D(ID3D11Device device, int width, int height, int depth, Format format)
+        private static ID3D12Resource CreateResource(DivisionComputeContext context, int width, int height, int depth, Format format)
         {
-            ArgumentNullException.ThrowIfNull(device);
             if (format == Format.Unknown)
                 throw new ArgumentException("A texture format is required.", nameof(format));
+
             GpuTexture3DHelpers.ValidateSize(width, height, depth);
-
-            _device = device;
-            Width = width;
-            Height = height;
-            Depth = depth;
-            Format = format;
-            ElementSize = GpuTexture3DHelpers.GetElementSize<T>();
-            Texture = GpuTexture3DHelpers.CreateTexture(device, width, height, depth, format, writable: true);
-            Srv = GpuTexture3DHelpers.CreateSrv(device, Texture, format);
-            Uav = GpuTexture3DHelpers.CreateUav(device, Texture, format, depth);
+            return GpuTexture3DHelpers.CreateTexture(context, width, height, depth, format, writable: true, $"RWTexture3D<{typeof(T).Name}>");
         }
 
-        /// <summary>
-        /// Copies the current GPU contents into a new CPU array in
-        /// <c>x + y * Width + z * Width * Height</c> order.
-        /// </summary>
-        public T[] GetData(ID3D11DeviceContext context)
-            => GpuTexture3DHelpers.Read<T>(_device, context, Texture, Width, Height, Depth, Format);
+        /// <summary>Copies the current GPU contents into a new CPU array in x/y/z order.</summary>
+        public T[] GetData(DivisionCommandQueue? queue = null)
+            => GpuTexture3DHelpers.Read<T>(Context, this, Width, Height, Depth, Format, queue);
 
-        /// <summary>
-        /// Uploads a complete CPU volume into the texture.
-        /// </summary>
-        public void SetData(ID3D11DeviceContext context, ReadOnlySpan<T> data)
-            => GpuTexture3DHelpers.Write(context, Texture, Width, Height, Depth, data);
+        /// <summary>Copies the current GPU contents into an existing CPU array.</summary>
+        public void GetData(Span<T> destination, DivisionCommandQueue? queue = null)
+            => GpuTexture3DHelpers.Read<T>(Context, this, Width, Height, Depth, Format, destination, queue);
 
-        /// <inheritdoc/>
-        public void Dispose()
-        {
-            Srv?.Dispose();
-            Uav?.Dispose();
-            Texture?.Dispose();
-        }
+        /// <summary>Uploads a complete CPU volume into the texture.</summary>
+        public void SetData(ReadOnlySpan<T> data, DivisionCommandQueue? queue = null)
+            => GpuTexture3DHelpers.Write(Context, this, Width, Height, Depth, data, queue);
     }
 }

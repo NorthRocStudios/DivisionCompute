@@ -15,14 +15,14 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
-using Vortice.D3DCompiler;
 using Vortice.Direct3D;
+using Vortice.Dxc;
 
 namespace DivisionEngine
 {
     /// <summary>
-    /// Translates C# shader structs to HLSL and compiles them to DXBC bytecode
-    /// that can be loaded into a D3D11 compute shader.
+    /// Translates C# shader structs to HLSL and compiles them with DXC to DXIL
+    /// bytecode for Direct3D 12 compute shaders and work graphs.
     /// </summary>
     /// <remarks>
     /// A single instance can be reused across many shader types and threads. The
@@ -32,7 +32,7 @@ namespace DivisionEngine
     public class DivisionShaderCompiler
     {
         /// <summary>
-        /// Raised for every translation, cache lookup and D3DCompile attempt. Hosts
+        /// Raised for every translation, cache lookup and DXC compilation attempt. Hosts
         /// forward these into their own log (the editor console, for example) so shader
         /// compilation is visible next to the rest of the engine's logging.
         /// </summary>
@@ -110,7 +110,19 @@ namespace DivisionEngine
         }
 
         /// <summary>
-        /// One-shot helper: translates a shader type to HLSL and compiles it to DXBC.
+        /// Creates a compiler associated with a context, so batch compilation uses
+        /// that context's configured shader model.
+        /// </summary>
+        public DivisionShaderCompiler(DivisionComputeContext context)
+        {
+            ArgumentNullException.ThrowIfNull(context);
+            Context = context;
+        }
+
+        internal DivisionComputeContext? Context { get; }
+
+        /// <summary>
+        /// One-shot helper: translates a shader type to HLSL and compiles it to DXIL.
         /// </summary>
         /// <param name="shaderType">The C# struct marked with <see cref="ShaderAttribute"/>.</param>
         /// <returns>
@@ -125,7 +137,10 @@ namespace DivisionEngine
                 return HLSLCompilationResult.Failure(translationResult.ErrorMessage ?? "No error message provided");
 
             // Compile HLSL to bytecode (all kernels in one shader)
-            HLSLCompilationResult compileResult = CompileHLSL(translationResult);
+            HLSLCompilationResult compileResult = CompileHLSL(
+                translationResult,
+                ShaderFlags.None,
+                Context?.Options.ShaderModel ?? DivisionShaderModel.Model6_0);
             return compileResult;
         }
 
@@ -178,7 +193,9 @@ namespace DivisionEngine
             IReadOnlyList<HLSLTranslationResult> translations = TranslateShaders(shaderTypes);
             var results = new HLSLCompilationResult[translations.Count];
 
-            Parallel.For(0, translations.Count, index => results[index] = CompileHLSL(translations[index]));
+            DivisionShaderModel shaderModel = Context?.Options.ShaderModel ?? DivisionShaderModel.Model6_0;
+            Parallel.For(0, translations.Count,
+                index => results[index] = CompileHLSL(translations[index], ShaderFlags.None, shaderModel));
             return results;
         }
 
@@ -271,11 +288,11 @@ namespace DivisionEngine
         }
 
         /// <summary>
-        /// Compiles the HLSL source of a successful translation into DXBC bytecode.
+        /// Compiles the HLSL source of a successful translation into DXIL bytecode.
         /// </summary>
         /// <param name="translatedShader">A successful result from <see cref="TranslateShader"/>.</param>
         /// <returns>
-        /// A result containing the compiled bytecode on success, or the D3DCompiler
+        /// A result containing the compiled bytecode on success, or the DXC
         /// error output on failure.
         /// </returns>
         public static HLSLCompilationResult CompileHLSL(HLSLTranslationResult translatedShader)
@@ -283,15 +300,19 @@ namespace DivisionEngine
 
         /// <summary>
         /// Compiles the HLSL source of a successful translation with explicit
-        /// D3DCompile flags.
+        /// DXC flags.
         /// </summary>
         /// <param name="translatedShader">A successful result from <see cref="TranslateShader"/>.</param>
-        /// <param name="flags">Flags passed to D3DCompile.</param>
+        /// <param name="flags">Flags passed to DXC.</param>
+        /// <param name="shaderModel">The shader model used for compute profiles.</param>
         /// <returns>
-        /// A result containing the compiled bytecode on success, or the D3DCompiler
+        /// A result containing the compiled bytecode on success, or the DXC
         /// error output on failure.
         /// </returns>
-        public static HLSLCompilationResult CompileHLSL(HLSLTranslationResult translatedShader, ShaderFlags flags)
+        public static HLSLCompilationResult CompileHLSL(
+            HLSLTranslationResult translatedShader,
+            ShaderFlags flags,
+            DivisionShaderModel shaderModel = DivisionShaderModel.Model6_0)
         {
             ArgumentNullException.ThrowIfNull(translatedShader);
 
@@ -305,9 +326,14 @@ namespace DivisionEngine
                     $"Shader '{translatedShader.ShaderTypeName}' has no kernels to compile.",
                     translatedShader.ShaderTypeName);
 
-            // D3DCompile compiles one entry point per call. Compile every kernel
+            if (translatedShader.IsWorkGraph)
+                return CompileWorkGraph(translatedShader, flags);
+
+            string profile = GetComputeProfile(shaderModel);
+
+            // DXC compiles one entry point per call. Compile every kernel
             // separately so dispatching a non-first kernel does not silently run
-            // the first kernel's bytecode - but do it in parallel: D3DCompile is
+            // the first kernel's bytecode - but do it in parallel: DXC is
             // thread-safe, and a multi-kernel shader otherwise pays the full
             // front-end cost once per kernel, serially.
             int kernelCount = translatedShader.KernelNames.Count;
@@ -319,11 +345,10 @@ namespace DivisionEngine
             {
                 string kernelName = translatedShader.KernelNames[index];
 
-                // D3DCompile is extremely slow for the large raymarching shader (its
-                // front end expands the inlined call graph to six-figure instruction
-                // counts), so a successful compilation is cached on disk and reused
-                // until the HLSL or the flags change.
-                byte[]? cachedBytecode = TryReadCachedBytecode(translatedShader, kernelName, flags);
+                // Compiling the large raymarching shader can be expensive, so a
+                // successful compilation is cached on disk and reused until the
+                // HLSL, flags, or shader model change.
+                byte[]? cachedBytecode = TryReadCachedBytecode(translatedShader, kernelName, flags, profile);
                 if (cachedBytecode is not null)
                 {
                     kernelBytecodes[index] = cachedBytecode;
@@ -341,44 +366,30 @@ namespace DivisionEngine
 
                 try
                 {
-                    Result compileResult = Compiler.Compile(
-                        translatedShader.HLSLCode,
-                        null!,
-                        null!,
+                    (bool compiled, byte[]? compiledBytecode, string diagnostics) = CompileWithDxc(
+                        translatedShader.HLSLCode!,
+                        profile,
                         kernelName,
-                        translatedShader.ShaderTypeName,
-                        "cs_5_0",
-                        flags,
-                        out Blob? codeBlob,
-                        out Blob? errorBlob);
+                        flags);
 
                     long compileMilliseconds = compileWatch.ElapsedMilliseconds;
+                    string kernelDebug = diagnostics;
 
-                    string kernelDebug = string.Empty;
-                    if (errorBlob is not null && errorBlob.AsBytes().Length > 0)
+                    if (!compiled || compiledBytecode is null)
                     {
-                        kernelDebug = Encoding.UTF8.GetString(errorBlob.AsBytes())
-                            ?? compileResult.Description
-                            ?? "No additional compilation info";
-                    }
+                        if (string.IsNullOrWhiteSpace(kernelDebug))
+                            kernelDebug = "No additional compiler output";
 
-                    if (compileResult.Failure || codeBlob is null)
-                    {
                         LogMessage(ShaderLogLevel.Error,
                             $"Shader '{translatedShader.ShaderTypeName}' kernel '{kernelName}': compilation failed: {kernelDebug}");
-                        if (string.IsNullOrWhiteSpace(kernelDebug))
-                            kernelDebug = compileResult.Description ?? "No additional compilation info";
-
                         kernelFailures[index] = $"Kernel '{kernelName}' failed to compile:\n{kernelDebug}";
-                        errorBlob?.Dispose();
-                        codeBlob?.Dispose();
                         return;
                     }
 
-                    byte[] bytecode = codeBlob.AsBytes();
+                    byte[] bytecode = compiledBytecode;
                     kernelBytecodes[index] = bytecode;
                     compiledShaders[translatedShader.ShaderTypeName] = 0;
-                    WriteCachedBytecode(translatedShader, kernelName, flags, bytecode);
+                    WriteCachedBytecode(translatedShader, kernelName, flags, profile, bytecode);
 
                     var kernelLog = new StringBuilder();
                     kernelLog.AppendLine($"Kernel '{kernelName}': {bytecode.Length} bytes");
@@ -391,9 +402,6 @@ namespace DivisionEngine
                     if (!string.IsNullOrWhiteSpace(kernelDebug))
                         LogMessage(ShaderLogLevel.Warning,
                             $"Shader '{translatedShader.ShaderTypeName}' kernel '{kernelName}' compiler output: {kernelDebug.Trim()}");
-
-                    codeBlob.Dispose();
-                    errorBlob?.Dispose();
                 }
                 catch (Exception ex)
                 {
@@ -518,6 +526,154 @@ namespace DivisionEngine
             //}
         }
 
+        private const string WorkGraphProfile = "lib_6_8";
+        private const string WorkGraphCacheLabel = "<workgraph>";
+
+        private static string GetComputeProfile(DivisionShaderModel shaderModel)
+        {
+            int value = (int)shaderModel;
+            return $"cs_{value / 10}_{value % 10}";
+        }
+
+        /// <summary>
+        /// Compiles a work graph library (all nodes in one DXIL blob) with DXC.
+        /// </summary>
+        private static HLSLCompilationResult CompileWorkGraph(HLSLTranslationResult translatedShader, ShaderFlags flags)
+        {
+            byte[]? cached = TryReadCachedBytecode(translatedShader, WorkGraphCacheLabel, flags, WorkGraphProfile);
+            if (cached is not null)
+            {
+                compiledShaders[translatedShader.ShaderTypeName] = 0;
+                LogMessage(ShaderLogLevel.Info,
+                    $"Work graph '{translatedShader.ShaderTypeName}': cache hit ({cached.Length:N0} bytes)");
+                return HLSLCompilationResult.Success(
+                    translatedShader.HLSLCode!,
+                    translatedShader.KernelNames,
+                    $"Work graph: {cached.Length} bytes (cache hit)",
+                    translatedShader.ShaderTypeName,
+                    new[] { cached },
+                    translatedShader.UsedGeneratedDescriptor,
+                    isWorkGraph: true);
+            }
+
+            LogMessage(ShaderLogLevel.Info,
+                $"Work graph '{translatedShader.ShaderTypeName}': compiling HLSL with DXC ({flags})...");
+
+            Stopwatch watch = Stopwatch.StartNew();
+            (bool compiled, byte[]? bytecode, string diagnostics) = CompileWithDxc(
+                translatedShader.HLSLCode!,
+                WorkGraphProfile,
+                entryPoint: null,
+                flags);
+            long milliseconds = watch.ElapsedMilliseconds;
+
+            if (!compiled || bytecode is null)
+            {
+                if (string.IsNullOrWhiteSpace(diagnostics))
+                    diagnostics = "DXC produced no work graph bytecode.";
+
+                LogMessage(ShaderLogLevel.Error,
+                    $"Work graph '{translatedShader.ShaderTypeName}': compilation failed: {diagnostics}");
+                return HLSLCompilationResult.Failure(
+                    $"Work graph '{translatedShader.ShaderTypeName}' failed to compile:\n{diagnostics}",
+                    translatedShader.ShaderTypeName);
+            }
+
+            WriteCachedBytecode(translatedShader, WorkGraphCacheLabel, flags, WorkGraphProfile, bytecode);
+            compiledShaders[translatedShader.ShaderTypeName] = 0;
+            LogMessage(ShaderLogLevel.Info,
+                $"Work graph '{translatedShader.ShaderTypeName}': compiled in {milliseconds:N0} ms ({bytecode.Length:N0} bytes)");
+
+            var debug = new StringBuilder();
+            debug.AppendLine($"Work graph: {bytecode.Length} bytes");
+            if (!string.IsNullOrWhiteSpace(diagnostics))
+                debug.AppendLine(diagnostics.TrimEnd());
+
+            return HLSLCompilationResult.Success(
+                translatedShader.HLSLCode!,
+                translatedShader.KernelNames,
+                debug.ToString().TrimEnd(),
+                translatedShader.ShaderTypeName,
+                new[] { bytecode },
+                translatedShader.UsedGeneratedDescriptor,
+                isWorkGraph: true);
+        }
+
+        /// <summary>
+        /// Runs DXC for one profile/entry point and returns the DXIL blob and diagnostics.
+        /// </summary>
+        private static (bool Success, byte[]? Bytecode, string Diagnostics) CompileWithDxc(
+            string hlsl,
+            string profile,
+            string? entryPoint,
+            ShaderFlags flags)
+        {
+            var arguments = new List<string> { "-T", profile };
+            if (!string.IsNullOrEmpty(entryPoint))
+            {
+                arguments.Add("-E");
+                arguments.Add(entryPoint);
+            }
+
+            if ((flags & ShaderFlags.SkipOptimization) != 0)
+                arguments.Add("-Od");
+            else if ((flags & ShaderFlags.OptimizationLevel1) != 0)
+                arguments.Add("-O1");
+            else if ((flags & ShaderFlags.OptimizationLevel2) != 0)
+                arguments.Add("-O2");
+            else if ((flags & ShaderFlags.OptimizationLevel3) != 0)
+                arguments.Add("-O3");
+
+            if ((flags & ShaderFlags.Debug) != 0)
+                arguments.Add("-Zi");
+            if ((flags & ShaderFlags.WarningsAreErrors) != 0)
+                arguments.Add("-WX");
+            if ((flags & ShaderFlags.IEEEStrict) != 0)
+                arguments.Add("-Gis");
+
+            IDxcResult? result = null;
+            try
+            {
+                result = DxcCompiler.Compile(hlsl, [.. arguments], null);
+                Result status = result.GetStatus();
+                string diagnostics = string.Empty;
+
+                if (result.HasOutput(DxcOutKind.Errors))
+                {
+                    using IDxcBlob errorBlob = result.GetOutput(DxcOutKind.Errors);
+                    byte[] errorBytes = errorBlob.AsBytes();
+                    if (errorBytes.Length > 0)
+                        diagnostics = Encoding.UTF8.GetString(errorBytes);
+                }
+
+                if (status.Failure)
+                {
+                    if (string.IsNullOrWhiteSpace(diagnostics))
+                        diagnostics = status.Description ?? "DXC compilation failed.";
+                    return (false, null, diagnostics);
+                }
+
+                if (!result.HasOutput(DxcOutKind.Object))
+                {
+                    string message = "DXC produced no object output.";
+                    if (!string.IsNullOrWhiteSpace(diagnostics))
+                        message += "\n" + diagnostics;
+                    return (false, null, message);
+                }
+
+                using IDxcBlob objectBlob = result.GetOutput(DxcOutKind.Object);
+                return (true, objectBlob.AsBytes(), diagnostics);
+            }
+            catch (Exception ex)
+            {
+                return (false, null, $"DXC invocation failed: {ex.GetType().Name}: {ex.Message}");
+            }
+            finally
+            {
+                result?.Dispose();
+            }
+        }
+
         /// <summary>
         /// Parses the C# source file containing <paramref name="shaderType"/> and emits HLSL.
         /// </summary>
@@ -542,7 +698,8 @@ namespace DivisionEngine
                     generated.HlslCode,
                     [.. generated.KernelNames],
                     generated.ShaderTypeName,
-                    usedGeneratedDescriptor: true);
+                    usedGeneratedDescriptor: true,
+                    isWorkGraph: generated.IsWorkGraph);
             }
 
             return TranslateShaderFromSource(shaderType);
@@ -595,10 +752,13 @@ namespace DivisionEngine
                     return HLSLTranslationResult.Failure(message, shaderType.Name);
                 }
 
+                bool isWorkGraph = IsWorkGraphStruct(structDeclaration, semanticModel);
                 List<string> kernelNames = FindAllKernelNames(structDeclaration, semanticModel);
                 if (kernelNames.Count == 0)
                 {
-                    string message = $"No [Kernel] methods found in struct '{shaderType.Name}'";
+                    string message = isWorkGraph
+                        ? $"No [Node] methods found in work graph struct '{shaderType.Name}'"
+                        : $"No [Kernel] methods found in struct '{shaderType.Name}'";
                     LogMessage(ShaderLogLevel.Error, $"Shader '{shaderType.Name}': {message}");
                     return HLSLTranslationResult.Failure(message, shaderType.Name);
                 }
@@ -607,7 +767,7 @@ namespace DivisionEngine
                 string hlslCode = translator.Translate(structDeclaration);
                 LogMessage(ShaderLogLevel.Info,
                     $"Shader '{shaderType.Name}': translated {hlslCode.Count(c => c == '\n') + 1:N0} HLSL lines in {translationWatch.ElapsedMilliseconds:N0} ms");
-                return HLSLTranslationResult.Success(hlslCode, kernelNames, shaderType.Name);
+                return HLSLTranslationResult.Success(hlslCode, kernelNames, shaderType.Name, isWorkGraph: isWorkGraph);
             }
             catch (Exception ex)
             {
@@ -720,25 +880,37 @@ namespace DivisionEngine
             CacheDirectory is null ||
             Environment.GetEnvironmentVariable("DIVISION_DISABLE_SHADER_CACHE") is "1" or "true";
 
-        private static readonly byte[] CacheHeader = "DVSHC1\0"u8.ToArray();
+        private static readonly byte[] CacheHeader = "DVSHC2\0"u8.ToArray();
 
-        private static string? CachePath(HLSLTranslationResult shader, string kernelName, ShaderFlags flags)
+        private const string CacheSchemaVersion = "dxc-dxil-v2";
+
+        private static string? CachePath(
+            HLSLTranslationResult shader,
+            string kernelName,
+            ShaderFlags flags,
+            string profile)
         {
             if (CacheDisabled) return null;
 
             string keySource = string.Concat(
-                typeof(DivisionShaderCompiler).Assembly.GetName().Version?.ToString() ?? "0",
+                CacheSchemaVersion,
+                "|", typeof(DxcCompiler).Assembly.GetName().Version?.ToString() ?? "0",
+                "|", profile,
                 "|", shader.ShaderTypeName, "|", kernelName, "|", flags.ToString(),
                 "|", shader.HLSLCode ?? string.Empty);
 
             byte[] hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(keySource));
-            string name = Convert.ToHexString(hash, 0, 16).ToLowerInvariant() + ".dxbc";
+            string name = Convert.ToHexString(hash, 0, 16).ToLowerInvariant() + ".dxil";
             return Path.Combine(CacheDirectory!, name);
         }
 
-        private static byte[]? TryReadCachedBytecode(HLSLTranslationResult shader, string kernelName, ShaderFlags flags)
+        private static byte[]? TryReadCachedBytecode(
+            HLSLTranslationResult shader,
+            string kernelName,
+            ShaderFlags flags,
+            string profile)
         {
-            string? path = CachePath(shader, kernelName, flags);
+            string? path = CachePath(shader, kernelName, flags, profile);
             if (path is null || !File.Exists(path)) return null;
             return ReadCacheFile(path);
         }
@@ -765,9 +937,14 @@ namespace DivisionEngine
             }
         }
 
-        private static void WriteCachedBytecode(HLSLTranslationResult shader, string kernelName, ShaderFlags flags, byte[] bytecode)
+        private static void WriteCachedBytecode(
+            HLSLTranslationResult shader,
+            string kernelName,
+            ShaderFlags flags,
+            string profile,
+            byte[] bytecode)
         {
-            string? path = CachePath(shader, kernelName, flags);
+            string? path = CachePath(shader, kernelName, flags, profile);
             if (path is null) return;
 
             try
@@ -1071,10 +1248,29 @@ namespace DivisionEngine
             foreach (MethodDeclarationSyntax method in structDeclaration.Members.OfType<MethodDeclarationSyntax>())
             {
                 IMethodSymbol? methodSymbol = semanticModel.GetDeclaredSymbol(method);
-                if (methodSymbol?.GetAttributes().Any(attr => attr.AttributeClass?.Name == "KernelAttribute") == true)
+                if (methodSymbol?.GetAttributes().Any(attr =>
+                        attr.AttributeClass?.Name is "KernelAttribute" or "NodeAttribute") == true)
                     kernelNames.Add(method.Identifier.Text);
             }
             return kernelNames;
+        }
+
+        private static bool IsWorkGraphStruct(StructDeclarationSyntax structDeclaration, SemanticModel semanticModel)
+        {
+            if (semanticModel.GetDeclaredSymbol(structDeclaration)?.GetAttributes().Any(
+                    attr => attr.AttributeClass?.Name == "WorkGraphAttribute") == true)
+            {
+                return true;
+            }
+
+            foreach (MethodDeclarationSyntax method in structDeclaration.Members.OfType<MethodDeclarationSyntax>())
+            {
+                IMethodSymbol? methodSymbol = semanticModel.GetDeclaredSymbol(method);
+                if (methodSymbol?.GetAttributes().Any(attr => attr.AttributeClass?.Name == "NodeAttribute") == true)
+                    return true;
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -1097,11 +1293,10 @@ namespace DivisionEngine
         /// <returns>The absolute path to the source file, or <c>null</c> if not found.</returns>
         private static string? GetSourceFilePath(Type shaderType)
         {
-            ShaderAttribute? attr = shaderType.GetCustomAttribute<ShaderAttribute>();
-            if (attr is null || string.IsNullOrEmpty(attr.SourceFilePath))
+            string? rawPath = shaderType.GetCustomAttribute<ShaderAttribute>()?.SourceFilePath
+                ?? shaderType.GetCustomAttribute<WorkGraphAttribute>()?.SourceFilePath;
+            if (string.IsNullOrEmpty(rawPath))
                 return null;
-
-            string rawPath = attr.SourceFilePath;
 
             // Fast path: absolute path that still exists on disk.
             if (Path.IsPathRooted(rawPath) && File.Exists(rawPath))

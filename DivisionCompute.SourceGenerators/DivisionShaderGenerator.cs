@@ -39,6 +39,7 @@ namespace DivisionCompute.SourceGenerators
     public sealed class DivisionShaderGenerator : IIncrementalGenerator
     {
         private const string ShaderAttributeMetadataName = "DivisionEngine.ShaderAttribute";
+        private const string WorkGraphAttributeMetadataName = "DivisionEngine.WorkGraphAttribute";
         private const string GenerateDescriptorPropertyName = "GenerateDescriptor";
 
         private static readonly DiagnosticDescriptor TranslationFailed = new(
@@ -54,11 +55,11 @@ namespace DivisionCompute.SourceGenerators
         private static readonly DiagnosticDescriptor NoKernelsFound = new(
             id: "DIVSGEN002",
             title: "Shader has no kernels",
-            messageFormat: "Shader '{0}' has no methods marked with [Kernel]",
+            messageFormat: "Shader '{0}' has no methods marked with [Kernel] or [Node]",
             category: "DivisionCompute.Shaders",
             defaultSeverity: DiagnosticSeverity.Error,
             isEnabledByDefault: true,
-            description: "A [Shader] struct needs at least one [Kernel] method to be dispatchable.");
+            description: "A [Shader] struct needs at least one [Kernel] method, and a [WorkGraph] struct needs at least one [Node] method, to be dispatchable.");
 
         /// <inheritdoc/>
         public void Initialize(IncrementalGeneratorInitializationContext context)
@@ -69,7 +70,19 @@ namespace DivisionCompute.SourceGenerators
                     static (node, _) => node is StructDeclarationSyntax,
                     static (attributeContext, token) => CreateModel(attributeContext, token));
 
+            IncrementalValuesProvider<ShaderModel?> workGraphModels =
+                context.SyntaxProvider.ForAttributeWithMetadataName(
+                    WorkGraphAttributeMetadataName,
+                    static (node, _) => node is StructDeclarationSyntax,
+                    static (attributeContext, token) => CreateModel(attributeContext, token));
+
             context.RegisterSourceOutput(models, static (productionContext, model) =>
+            {
+                if (model is not null)
+                    Emit(productionContext, model);
+            });
+
+            context.RegisterSourceOutput(workGraphModels, static (productionContext, model) =>
             {
                 if (model is not null)
                     Emit(productionContext, model);
@@ -136,7 +149,8 @@ namespace DivisionCompute.SourceGenerators
                     uniformByteSize,
                     location,
                     string.IsNullOrEmpty(sourceFilePath) ? null : sourceFilePath,
-                    sourceHash);
+                    sourceHash,
+                    translator.IsWorkGraph);
             }
             catch (Exception ex) when (
                 ex is NotSupportedException or InvalidOperationException or ArgumentException or FormatException)
@@ -212,7 +226,8 @@ namespace DivisionCompute.SourceGenerators
             source.AppendLine($"                    {UniformArray(model.Uniforms)},");
             source.AppendLine($"                    {model.UniformByteSize},");
             source.AppendLine($"                    {StringLiteralOrNull(model.SourceFilePath)},");
-            source.AppendLine($"                    {StringLiteralOrNull(model.SourceHash)}));");
+            source.AppendLine($"                    {StringLiteralOrNull(model.SourceHash)},");
+            source.AppendLine($"                    {(model.IsWorkGraph ? "true" : "false")}));");
             source.AppendLine("        }");
             source.AppendLine("    }");
             source.AppendLine("}");

@@ -76,6 +76,7 @@ namespace DivisionEngine
     {
         private const int RegisterSize = 16;
         private const string ShaderResourceAttributeName = "ShaderResourceAttribute";
+        private const string GroupSharedAttributeName = "GroupSharedAttribute";
 
         private static readonly Dictionary<Type, ShaderUniformLayout> Cache = [];
         private static readonly Lock CacheLock = new();
@@ -84,7 +85,7 @@ namespace DivisionEngine
 
         /// <summary>
         /// The size of the parameter constant buffer in bytes. Always a positive
-        /// multiple of 16, as D3D11 requires.
+        /// multiple of 16, as a D3D12 constant buffer requires.
         /// </summary>
         public int ByteSize { get; }
 
@@ -183,12 +184,17 @@ namespace DivisionEngine
                 .GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
                 .Where(field => !field.IsStatic)
                 .Where(field => !HasShaderResourceAttribute(field))
+                .Where(field => !HasGroupSharedAttribute(field))
                 .OrderBy(field => field.MetadataToken)];
         }
 
         private static bool HasShaderResourceAttribute(FieldInfo field)
             => field.GetCustomAttributes(inherit: false)
                 .Any(attribute => attribute.GetType().Name == ShaderResourceAttributeName);
+
+        private static bool HasGroupSharedAttribute(FieldInfo field)
+            => field.GetCustomAttributes(inherit: false)
+                .Any(attribute => attribute.GetType().Name == GroupSharedAttributeName);
 
         private static UniformKind GetKind(Type type, Type shaderType, FieldInfo field)
         {

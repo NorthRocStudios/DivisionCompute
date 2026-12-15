@@ -74,7 +74,8 @@ namespace DivisionCompute.SourceGenerators
         string? Error,
         bool NoKernels,
         string? SourceFilePath,
-        string? SourceHash)
+        string? SourceHash,
+        bool IsWorkGraph)
     {
         public static ShaderModel Success(
             INamedTypeSymbol shaderSymbol,
@@ -85,7 +86,8 @@ namespace DivisionCompute.SourceGenerators
             int uniformByteSize,
             SourceLocation location,
             string? sourceFilePath,
-            string? sourceHash)
+            string? sourceHash,
+            bool isWorkGraph)
         {
             var resourceModels = new ResourceModel[resources.Count];
             for (int i = 0; i < resources.Count; i++)
@@ -121,7 +123,8 @@ namespace DivisionCompute.SourceGenerators
                 Error: null,
                 NoKernels: false,
                 SourceFilePath: sourceFilePath,
-                SourceHash: sourceHash);
+                SourceHash: sourceHash,
+                IsWorkGraph: isWorkGraph);
         }
 
         public static ShaderModel Failure(INamedTypeSymbol shaderSymbol, SourceLocation location, string error)
@@ -144,6 +147,7 @@ namespace DivisionCompute.SourceGenerators
                 Error: error,
                 NoKernels: noKernels,
                 SourceFilePath: null,
-                SourceHash: null);
+                SourceHash: null,
+                IsWorkGraph: false);
     }
 }

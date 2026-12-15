@@ -45,9 +45,15 @@ namespace DivisionEngine
         /// </summary>
         public bool UsedGeneratedDescriptor { get; }
 
+        /// <summary>
+        /// True when the translated struct is a work graph (node shaders compiled as a
+        /// DXIL library instead of a single compute kernel).
+        /// </summary>
+        public bool IsWorkGraph { get; }
+
         private HLSLTranslationResult(bool success, string? hlslCode, string? errorMessage,
                                    List<string> kernelNames, string shaderTypeName,
-                                   bool usedGeneratedDescriptor)
+                                   bool usedGeneratedDescriptor, bool isWorkGraph)
         {
             IsSuccess = success;
             HLSLCode = hlslCode;
@@ -55,6 +61,7 @@ namespace DivisionEngine
             KernelNames = kernelNames ?? [];
             ShaderTypeName = shaderTypeName;
             UsedGeneratedDescriptor = usedGeneratedDescriptor;
+            IsWorkGraph = isWorkGraph;
         }
 
         /// <summary>
@@ -66,13 +73,15 @@ namespace DivisionEngine
         /// <param name="usedGeneratedDescriptor">
         /// True when the HLSL came from a build-time descriptor.
         /// </param>
+        /// <param name="isWorkGraph">True when the shader is a work graph.</param>
         /// <returns>Compilation result container</returns>
         public static HLSLTranslationResult Success(
             string hlslCode,
             List<string> kernelNames,
             string shaderTypeName,
-            bool usedGeneratedDescriptor = false) =>
-            new HLSLTranslationResult(true, hlslCode, null, kernelNames, shaderTypeName, usedGeneratedDescriptor);
+            bool usedGeneratedDescriptor = false,
+            bool isWorkGraph = false) =>
+            new HLSLTranslationResult(true, hlslCode, null, kernelNames, shaderTypeName, usedGeneratedDescriptor, isWorkGraph);
 
         /// <summary>
         /// Create a failed compilation result.
@@ -81,7 +90,7 @@ namespace DivisionEngine
         /// <param name="shaderTypeName">Shader type name if available</param>
         /// <returns>Compilation result container</returns>
         public static HLSLTranslationResult Failure(string errorMessage, string shaderTypeName = "Unknown") =>
-            new HLSLTranslationResult(false, null, errorMessage, [], shaderTypeName, false);
+            new HLSLTranslationResult(false, null, errorMessage, [], shaderTypeName, false, false);
 
         /// <summary>
         /// Compilation result string.

@@ -47,6 +47,7 @@ namespace DivisionEngine
     {
         private const int RegisterSize = 16;
         private const string ShaderResourceAttributeName = "ShaderResourceAttribute";
+        private const string GroupSharedAttributeName = "GroupSharedAttribute";
         private const string UniformBufferName = DivisionShaderConstants.UniformBufferName;
 
         /// <summary>
@@ -146,7 +147,8 @@ namespace DivisionEngine
 
             foreach (IFieldSymbol field in GetInstanceFields(shaderSymbol))
             {
-                if (HasAttribute(field, ShaderResourceAttributeName))
+                if (HasAttribute(field, ShaderResourceAttributeName) ||
+                    HasAttribute(field, GroupSharedAttributeName))
                     continue;
 
                 fields.Add(field);

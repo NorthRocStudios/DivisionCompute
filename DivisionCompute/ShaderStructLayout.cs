@@ -314,7 +314,7 @@ namespace DivisionEngine
 
             if (managedSize > MaxStructuredBufferStride)
                 throw new NotSupportedException(
-                    $"Struct '{type.Name}' is {managedSize} bytes. D3D11 structured-buffer strides cannot exceed {MaxStructuredBufferStride} bytes.");
+                $"Struct '{type.Name}' is {managedSize} bytes. D3D12 structured-buffer strides cannot exceed {MaxStructuredBufferStride} bytes.");
 
             visiting.Remove(type);
         }

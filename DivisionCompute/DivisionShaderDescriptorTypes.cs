@@ -67,6 +67,7 @@ namespace DivisionEngine
         /// SHA-256 of the source file at build time, used to detect a shader edited
         /// after the build (hot reload) and fall back to the runtime translator.
         /// </param>
+        /// <param name="isWorkGraph">True when the descriptor describes a work graph.</param>
         public DivisionShaderDescriptor(
             string shaderTypeName,
             string hlslCode,
@@ -75,7 +76,8 @@ namespace DivisionEngine
             IReadOnlyList<DivisionUniformBinding> uniforms,
             int uniformByteSize,
             string? sourceFilePath = null,
-            string? sourceHash = null)
+            string? sourceHash = null,
+            bool isWorkGraph = false)
         {
             ShaderTypeName = shaderTypeName;
             HlslCode = hlslCode;
@@ -85,6 +87,7 @@ namespace DivisionEngine
             UniformByteSize = uniformByteSize;
             SourceFilePath = sourceFilePath;
             SourceHash = sourceHash;
+            IsWorkGraph = isWorkGraph;
         }
 
         /// <summary>
@@ -127,5 +130,11 @@ namespace DivisionEngine
         /// SHA-256 of the source file at build time, or <c>null</c> when unavailable.
         /// </summary>
         public string? SourceHash { get; }
+
+        /// <summary>
+        /// True when the descriptor describes a work graph: <see cref="KernelNames"/>
+        /// then lists node shader names and the HLSL is compiled as a library.
+        /// </summary>
+        public bool IsWorkGraph { get; }
     }
 }
