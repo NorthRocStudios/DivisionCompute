@@ -80,19 +80,46 @@ namespace DivisionEngine.Graphics
                 throw new ArgumentException("The initial data is larger than the target resource.", nameof(data));
 
             lock (context.SyncRoot)
-            {
-                ulong uploadOffset = context.UploadAllocator.Allocate(data.Length, 256);
-                context.UploadAllocator.Write(uploadOffset, data);
+                UploadBytes(context, target, 0, data, context.DirectQueue);
+        }
 
-                using DivisionCommandList list = context.DirectQueue.CreateCommandList();
+        /// <summary>
+        /// Copies <paramref name="data"/> into <paramref name="target"/> at
+        /// <paramref name="destinationByteOffset"/>. A payload larger than the upload
+        /// ring is split into chunks: each chunk is staged in the ring and copied by its
+        /// own command list, and the next chunk is allocated only after that list has
+        /// been submitted, so a ring wrap can drain the queues safely.
+        /// </summary>
+        private static void UploadBytes(
+            DivisionComputeContext context,
+            DivisionGpuResource target,
+            ulong destinationByteOffset,
+            ReadOnlySpan<byte> data,
+            DivisionCommandQueue uploadQueue)
+        {
+            int chunkSize = context.UploadAllocator.MaxUploadChunkSize;
+            int offset = 0;
+            while (offset < data.Length)
+            {
+                int count = Math.Min(chunkSize, data.Length - offset);
+                ReadOnlySpan<byte> chunk = data.Slice(offset, count);
+
+                // Allocate before opening the command list: a ring wrap waits for the
+                // queues to drain and refuses to do so while a list is open.
+                ulong uploadOffset = context.UploadAllocator.Allocate(count, 256);
+                context.UploadAllocator.Write(uploadOffset, chunk);
+
+                using DivisionCommandList list = uploadQueue.CreateCommandList();
                 target.Transition(list, ResourceStates.CopyDest);
                 list.Native.CopyBufferRegion(
                     target.Resource,
-                    0,
+                    destinationByteOffset + (ulong)offset,
                     context.UploadAllocator.Resource,
                     uploadOffset,
-                    (ulong)data.Length);
+                    (ulong)count);
                 list.Submit();
+
+                offset += count;
             }
         }
 
@@ -199,26 +226,12 @@ namespace DivisionEngine.Graphics
                     $"Cannot update GPU buffer '{resource.Name}' while it is used by an open command list.");
 
             int stride = (int)((long)resource.SizeInBytes / Math.Max(1, count));
-            ulong byteCount = (ulong)data.Length * (ulong)stride;
             ulong destinationOffset = (ulong)elementOffset * (ulong)stride;
             ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(data);
             DivisionCommandQueue uploadQueue = queue ?? context.DirectQueue;
 
             lock (context.SyncRoot)
-            {
-                ulong uploadOffset = context.UploadAllocator.Allocate(bytes.Length, 256);
-                context.UploadAllocator.Write(uploadOffset, bytes);
-
-                using DivisionCommandList list = uploadQueue.CreateCommandList();
-                resource.Transition(list, ResourceStates.CopyDest);
-                list.Native.CopyBufferRegion(
-                    resource.Resource,
-                    destinationOffset,
-                    context.UploadAllocator.Resource,
-                    uploadOffset,
-                    byteCount);
-                list.Submit();
-            }
+                UploadBytes(context, resource, destinationOffset, bytes, uploadQueue);
         }
     }
 }

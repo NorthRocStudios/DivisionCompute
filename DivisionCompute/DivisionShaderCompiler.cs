@@ -89,7 +89,7 @@ namespace DivisionEngine
         /// </summary>
         public static bool IsShaderCompiled(string shaderTypeName) => compiledShaders.ContainsKey(shaderTypeName);
 
-        private static void LogMessage(ShaderLogLevel level, string message)
+        internal static void LogMessage(ShaderLogLevel level, string message)
         {
             try
             {

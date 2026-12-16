@@ -1777,6 +1777,12 @@ namespace DivisionEngine
 
             // Function signature
             string signature = $"{hlslReturnType} {emittedName}({string.Join(", ", parameters)})";
+            // A [NoInline] C# attribute becomes the HLSL [noinline] attribute on both
+            // the forward declaration and the definition, so DXC keeps a real call
+            // instead of duplicating the function into every inlined caller.
+            if (method.AttributeLists.SelectMany(list => list.Attributes)
+                .Any(attr => IsAttributeNamed(attr, "NoInline")))
+                signature = "[noinline]\n" + signature;
             inlineFunctionSignatures.Add(signature);
             builder.Append(signature);
             builder.AppendLine();

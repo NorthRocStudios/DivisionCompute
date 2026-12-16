@@ -6,6 +6,8 @@
 // project root for full license terms.
 //
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using DivisionEngine.Graphics;
 using DivisionEngine.MathLib;
@@ -72,30 +74,7 @@ namespace DivisionEngine
 
             try
             {
-                for (int i = 0; i < compilation.KernelBytecodes.Count; i++)
-                {
-                    string kernelName = compilation.KernelNames[i];
-                    byte[] bytecode = compilation.KernelBytecodes[i];
-                    if (bytecode.Length == 0)
-                        throw new InvalidOperationException($"Kernel '{kernelName}' has an empty bytecode blob.");
-
-                    var description = new ComputePipelineStateDescription
-                    {
-                        RootSignature = _bindingLayout.RootSignature,
-                        ComputeShader = bytecode,
-                    };
-
-                    try
-                    {
-                        _pipelineStates[i] = context.Device.CreateComputePipelineState(description);
-                        _pipelineStates[i].Name = $"DivisionCompute.{shaderType.Name}.{kernelName}";
-                    }
-                    catch (Exception ex)
-                    {
-                        throw new InvalidOperationException(
-                            $"Failed to create the Direct3D 12 pipeline state for kernel '{kernelName}': {ex.Message}", ex);
-                    }
-                }
+                CreatePipelineStates(context, shaderType, compilation);
             }
             catch
             {
@@ -108,6 +87,256 @@ namespace DivisionEngine
             (_kernelNameToIndex, _kernelThreadSizes) = ParseKernels(compilation.HLSLCode, compilation.KernelNames);
         }
 
+        #region pipeline states
+
+        // D3D12 pipeline-state creation for the large raymarching kernels is dominated by
+        // the driver's DXIL -> SASS JIT: roughly one CPU core per kernel, superlinear in
+        // bytecode size, and with a peak private-memory footprint from ~0.3 GB for a tiny
+        // kernel to ~10.7 GB for ExecuteSer (cs_6_0 -Od, measured with artifacts/pso-probe).
+        // Creating every kernel on its own thread can therefore exhaust a 16 GB machine, so
+        // parallelism is opt-in and memory-budgeted. Small kernels may overlap a large JIT
+        // when their estimated peaks fit; large kernels only run concurrently when the
+        // budget explicitly allows it.
+        private const int DefaultPsoWorkers = 1;
+        private const long LargeKernelBytecodeBytes = 1L << 20;
+        private const long PsoColdThresholdMs = 250;
+
+        /// <summary>
+        /// Conservative estimate of the peak private memory the driver needs while JITting
+        /// one kernel, in MiB. Calibrated from the cs_6_0 -Od probe measurements
+        /// (ExecuteEdge ~0.6 GB, Execute ~7.6 GB, ExecuteReflection ~8.4 GB,
+        /// ExecuteRefraction ~3.4 GB, ExecuteSer ~10.7 GB, ExecuteDebug ~0.3 GB) and
+        /// rounded up.
+        /// </summary>
+        private static long EstimatePipelineStateMemoryMb(int bytecodeBytes)
+        {
+            double mb = bytecodeBytes / 1024.0;
+            return bytecodeBytes >= LargeKernelBytecodeBytes
+                ? 300 + (long)Math.Ceiling(mb * 2.8)
+                : 300 + (long)Math.Ceiling(mb * 0.9);
+        }
+
+        private static bool IsEnvironmentFlagSet(string name)
+        {
+            string? value = Environment.GetEnvironmentVariable(name);
+            return value is "1" or "true" or "TRUE" or "True";
+        }
+
+        private static int ResolvePsoWorkers()
+        {
+            string? raw = Environment.GetEnvironmentVariable("DIVISION_COMPUTE_PSO_WORKERS");
+            if (string.IsNullOrWhiteSpace(raw)) return DefaultPsoWorkers;
+            raw = raw.Trim();
+            if (raw.Equals("auto", StringComparison.OrdinalIgnoreCase))
+                return Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
+            return int.TryParse(raw, out int value) ? Math.Clamp(value, 1, 16) : DefaultPsoWorkers;
+        }
+
+        /// <summary>
+        /// Memory budget for concurrent pipeline-state creation, in MiB. An explicit
+        /// <c>DIVISION_COMPUTE_PSO_MEMORY_BUDGET_MB</c> wins; otherwise the budget is the
+        /// available physical memory minus a reserve for the engine and the rest of the
+        /// session. A budget of 0 disables concurrency.
+        /// </summary>
+        private static long ResolvePsoMemoryBudgetMb()
+        {
+            string? raw = Environment.GetEnvironmentVariable("DIVISION_COMPUTE_PSO_MEMORY_BUDGET_MB");
+            if (long.TryParse(raw, out long explicitMb) && explicitMb > 0)
+                return explicitMb;
+
+            try
+            {
+                var status = new MemoryStatusEx { Length = (uint)Marshal.SizeOf<MemoryStatusEx>() };
+                if (GlobalMemoryStatusEx(ref status) && status.AvailablePhysical > 0)
+                {
+                    long availableMb = (long)(status.AvailablePhysical >> 20);
+                    long reserveMb = Math.Max(2048, (long)(status.TotalPhysical >> 20) / 8);
+                    return Math.Max(0, availableMb - reserveMb);
+                }
+            }
+            catch
+            {
+                // Fall through to the conservative serial default.
+            }
+
+            return 0;
+        }
+
+        private void CreatePipelineStates(DivisionComputeContext context, Type shaderType,
+            HLSLCompilationResult compilation)
+        {
+            int count = compilation.KernelBytecodes.Count;
+            int workers = ResolvePsoWorkers();
+            long budgetMb = ResolvePsoMemoryBudgetMb();
+            bool parallel = workers > 1 && count > 1 && budgetMb > 0;
+
+            long phaseStart = Stopwatch.GetTimestamp();
+            int coldCount = 0;
+
+            if (!parallel)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (CreatePipelineState(context, shaderType, compilation, i, count))
+                        coldCount++;
+                }
+            }
+            else
+            {
+                var estimates = new long[count];
+                for (int i = 0; i < count; i++)
+                    estimates[i] = EstimatePipelineStateMemoryMb(compilation.KernelBytecodes[i].Length);
+
+                var gate = new object();
+                long reservedMb = 0;
+                int inFlight = 0;
+                int failedIndex = -1;
+                Exception? firstError = null;
+                var tasks = new Task[count];
+
+                for (int i = 0; i < count; i++)
+                {
+                    int index = i;
+                    lock (gate)
+                    {
+                        // Wait until this kernel's estimated peak fits, unless it is the only
+                        // one left so an over-budget kernel can still run on its own.
+                        while (inFlight > 0 && reservedMb + estimates[index] > budgetMb)
+                            Monitor.Wait(gate);
+                        reservedMb += estimates[index];
+                        inFlight++;
+                    }
+
+                    tasks[index] = Task.Run(() =>
+                    {
+                        try
+                        {
+                            if (CreatePipelineState(context, shaderType, compilation, index, count))
+                                Interlocked.Increment(ref coldCount);
+                        }
+                        catch (Exception ex)
+                        {
+                            lock (gate)
+                            {
+                                if (failedIndex < 0 || index < failedIndex)
+                                {
+                                    failedIndex = index;
+                                    firstError = ex;
+                                }
+                            }
+                            throw;
+                        }
+                        finally
+                        {
+                            lock (gate)
+                            {
+                                reservedMb -= estimates[index];
+                                inFlight--;
+                                Monitor.PulseAll(gate);
+                            }
+                        }
+                    });
+                }
+
+                try
+                {
+                    Task.WaitAll(tasks);
+                }
+                catch
+                {
+                    // Fall through to the recorded first failure below.
+                }
+
+                if (firstError is not null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
+            }
+
+            long phaseMs = (long)((Stopwatch.GetTimestamp() - phaseStart) * 1000.0 / Stopwatch.Frequency);
+            PipelineStateMilliseconds = phaseMs;
+            ColdPipelineStateCount = coldCount;
+            PipelineStatesCreatedInParallel = parallel;
+            string mode = parallel
+                ? $"parallel, budget {budgetMb:N0} MB"
+                : "serial";
+            DivisionShaderCompiler.LogMessage(ShaderLogLevel.Info,
+                $"Shader '{ShaderName}': {count} pipeline state(s) created in {phaseMs:N0} ms " +
+                $"({mode}; {coldCount} cold/JIT, {count - coldCount} warm/cache hit)");
+        }
+
+        /// <summary>
+        /// Creates one kernel's pipeline state, logging its start, duration and bytecode
+        /// hash (for cold JITs or when PSO diagnostics are enabled). Returns true when the
+        /// call took long enough to be a cold driver JIT rather than a warm cache hit.
+        /// </summary>
+        private bool CreatePipelineState(DivisionComputeContext context, Type shaderType,
+            HLSLCompilationResult compilation, int index, int count)
+        {
+            string kernelName = compilation.KernelNames[index];
+            byte[] bytecode = compilation.KernelBytecodes[index];
+            if (bytecode.Length == 0)
+                throw new InvalidOperationException($"Kernel '{kernelName}' has an empty bytecode blob.");
+
+            var description = new ComputePipelineStateDescription
+            {
+                RootSignature = _bindingLayout.RootSignature,
+                ComputeShader = bytecode,
+            };
+
+            DivisionShaderCompiler.LogMessage(ShaderLogLevel.Info,
+                $"Shader '{ShaderName}' kernel '{kernelName}': creating pipeline state " +
+                $"({index + 1}/{count}, {bytecode.Length:N0} bytes)...");
+
+            long started = Stopwatch.GetTimestamp();
+            try
+            {
+                ID3D12PipelineState state = context.Device.CreateComputePipelineState(description);
+                state.Name = $"DivisionCompute.{shaderType.Name}.{kernelName}";
+                _pipelineStates[index] = state;
+
+                long elapsedMs = (long)((Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency);
+                bool cold = elapsedMs >= PsoColdThresholdMs;
+                string detail = string.Empty;
+                if (cold || IsEnvironmentFlagSet("DIVISION_COMPUTE_PSO_DIAGNOSTICS"))
+                {
+                    byte[] hash = SHA256.HashData(bytecode);
+                    detail = $", bytecode sha256 {Convert.ToHexString(hash.AsSpan(0, 8)).ToLowerInvariant()}...";
+                }
+
+                DivisionShaderCompiler.LogMessage(ShaderLogLevel.Info,
+                    $"Shader '{ShaderName}' kernel '{kernelName}': pipeline state created in {elapsedMs:N0} ms " +
+                    $"({index + 1}/{count}, {bytecode.Length:N0} bytes{detail})");
+                return cold;
+            }
+            catch (Exception ex)
+            {
+                long elapsedMs = (long)((Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency);
+                DivisionShaderCompiler.LogMessage(ShaderLogLevel.Error,
+                    $"Shader '{ShaderName}' kernel '{kernelName}': pipeline state failed after {elapsedMs:N0} ms: {ex.Message}");
+                throw new InvalidOperationException(
+                    $"Failed to create the Direct3D 12 pipeline state for kernel '{kernelName}': {ex.Message}", ex);
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MemoryStatusEx
+        {
+            public uint Length;
+            public uint MemoryLoad;
+            public ulong TotalPhysical;
+            public ulong AvailablePhysical;
+            public ulong TotalPageFile;
+            public ulong AvailablePageFile;
+            public ulong TotalVirtual;
+            public ulong AvailableVirtual;
+            public ulong AvailableExtendedVirtual;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx buffer);
+
+        #endregion pipeline states
+
         /// <summary>
         /// When true, dispatches write geometry and binding details to <see cref="Debug"/>.
         /// </summary>
@@ -115,6 +344,22 @@ namespace DivisionEngine
 
         /// <summary>Name of the originating C# shader struct.</summary>
         public string ShaderName { get; }
+
+        /// <summary>
+        /// Wall time spent in the driver's <c>CreateComputePipelineState</c> calls for this
+        /// shader, in milliseconds. Set during construction; useful for telling a warm
+        /// driver cache hit from a cold JIT.
+        /// </summary>
+        public long PipelineStateMilliseconds { get; private set; }
+
+        /// <summary>
+        /// Number of kernels whose pipeline-state creation took long enough to be a cold
+        /// driver JIT rather than a warm cache hit.
+        /// </summary>
+        public int ColdPipelineStateCount { get; private set; }
+
+        /// <summary>True when this shader created more than one kernel with the parallel scheduler.</summary>
+        public bool PipelineStatesCreatedInParallel { get; private set; }
 
         /// <summary>True when the shader declares uniforms (plain, non-resource fields).</summary>
         public bool HasUniforms => _uniformLayout is { Fields.Count: > 0 };

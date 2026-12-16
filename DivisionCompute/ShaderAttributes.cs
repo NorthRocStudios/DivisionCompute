@@ -314,6 +314,20 @@ namespace DivisionEngine
         public int Count { get; }
     }
 
+    /// <summary>
+    /// Emits the HLSL <c>[noinline]</c> attribute on a translated shader function.
+    /// </summary>
+    /// <remarks>
+    /// Apply it to a C# helper method in a <see cref="ShaderAttribute"/>-decorated struct
+    /// to keep the function as a real DXIL call instead of inlining it at every call site.
+    /// DXC rejects vector or struct parameters on <c>[noinline]</c> functions in DXIL
+    /// validation, so give an outlined function scalar parameters only.
+    /// </remarks>
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class NoInlineAttribute : Attribute
+    {
+    }
+
     /// <summary>System values a work graph node parameter can receive.</summary>
     public enum NodeSystemValue
     {

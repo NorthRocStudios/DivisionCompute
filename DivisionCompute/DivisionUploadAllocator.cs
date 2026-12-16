@@ -14,6 +14,12 @@ namespace DivisionEngine
     /// Persistently mapped upload ring. Every allocation stays valid until the ring
     /// wraps, at which point all queues are drained before memory is reused.
     /// </summary>
+    /// <remarks>
+    /// A single allocation cannot exceed the ring, so the buffer and texture helpers
+    /// copy any larger upload through the ring in chunks. Chunked uploads allocate one
+    /// chunk, submit it, and only then allocate the next; when the ring wraps it drains
+    /// the queues safely while no command list is open.
+    /// </remarks>
     internal sealed class DivisionUploadAllocator : IDisposable
     {
         private readonly DivisionComputeContext _context;
@@ -57,6 +63,12 @@ namespace DivisionEngine
 
         internal ulong Capacity { get; }
 
+        /// <summary>
+        /// Largest single allocation the ring can serve. Buffer and texture uploads
+        /// larger than this are split into chunks of at most this size.
+        /// </summary>
+        internal int MaxUploadChunkSize => (int)Math.Min(Capacity, (ulong)int.MaxValue);
+
         internal ID3D12Resource Resource => _resource;
 
         /// <summary>
@@ -72,7 +84,9 @@ namespace DivisionEngine
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(alignment);
 
             if ((ulong)size > Capacity)
-                throw new ArgumentOutOfRangeException(nameof(size), "The allocation is larger than the upload ring.");
+                throw new ArgumentOutOfRangeException(
+                    nameof(size),
+                    $"The allocation of {size} bytes is larger than the upload ring ({Capacity} bytes).");
 
             ulong aligned = AlignUp(_offset, (ulong)alignment);
             if (aligned + (ulong)size > Capacity)

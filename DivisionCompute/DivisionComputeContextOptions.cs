@@ -63,6 +63,9 @@ namespace DivisionEngine
         /// <summary>
         /// Size of the upload ring used for buffer/texture uploads and uniform data.
         /// When the ring is full the library waits for the GPU and reuses it from the start.
+        /// Buffer and texture uploads larger than the ring are split into chunks that
+        /// are copied through it one at a time; the ring size only bounds a single chunk
+        /// (and the staging capacity reused before the queue is drained).
         /// </summary>
         public int UploadRingSizeInBytes { get; set; } = 64 * 1024 * 1024;
 
