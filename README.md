@@ -8,7 +8,7 @@
 
 **Your compute shaders are C#. DivisionCompute translates them to HLSL and compiles them to DXIL with DXC - at build time and at runtime when you edit them.**
 
-> **AI disclaimer:** This project was generated with DeepSeek Harness V4.1 Flash.
+> **AI disclaimer:** This project was generated with DeepSeek Harness V4.1 Flash. DivisionCompute is developed by [NorthRoc Studios](https://northroc.org/about/), an AI computer graphics research studio. Development is human-directed and uses DeepSeek Harness for code generation and testing.
 
 DivisionCompute is a source-to-source compiler and runtime that lets you write compute shaders directly in C#. A Roslyn source generator translates `[Shader]` and `[WorkGraph]` structs to HLSL during `dotnet build` and bakes the HLSL, kernel/node names, resource layout, packed uniform layout, and source hash into the assembly. The runtime translator takes over when a shader's source changes, so hot reload still works.
 
