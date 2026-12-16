@@ -8,6 +8,8 @@
 
 **Your compute shaders are C#. DivisionCompute translates them to HLSL and compiles them to DXIL with DXC - at build time and at runtime when you edit them.**
 
+> **AI disclaimer:** This project was generated with DeepSeek Harness V4.1 Flash.
+
 DivisionCompute is a source-to-source compiler and runtime that lets you write compute shaders directly in C#. A Roslyn source generator translates `[Shader]` and `[WorkGraph]` structs to HLSL during `dotnet build` and bakes the HLSL, kernel/node names, resource layout, packed uniform layout, and source hash into the assembly. The runtime translator takes over when a shader's source changes, so hot reload still works.
 
 The current backend is **Direct3D 12 on Windows** and compiles with **DXC** to **DXIL**, targeting shader model 6.0 and later. The API is ComputeSharp-shaped, not a drop-in replacement. The core translator is backend-agnostic, but a Vulkan backend is planned, not started. **No engine required.** The `DivisionEngine` namespace is shared with [Division Engine](https://github.com/NorthRocStudios/DivisionEngine) for convenience, but nothing in this package references the engine. [MIT](https://github.com/NorthRocStudios/DivisionCompute/blob/master/LICENSE.txt).
@@ -562,9 +564,3 @@ The full before/after mapping, a DivisionEngine checklist, and the list of new s
 - **Not a work-graphs-everything implementation.** Supported: broadcasting, coalescing, and thread nodes; CPU input records; node output arrays; multiple entrypoints; resources and uniforms. Not yet exposed: GPU-side input records, node local root arguments, mesh/draw nodes, and explicit work-graph command-list recording.
 - **Not device-injecting.** `DivisionComputeContext` creates and owns its D3D12 device and queues; there is no constructor that adopts a caller's existing `ID3D12Device`.
 - **Not 1.0.** Expect changes between minor versions. This release is a deliberate breaking change for Direct3D 11 consumers; the shader-authoring syntax is the surface that is intended to stay stable.
-
-## 💖 Support
-
-If you want to support DivisionCompute and the rest of the Division Engine ecosystem, sponsor me on GitHub:
-
-[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-ea4aaa?style=flat&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/Rex-J-W)
