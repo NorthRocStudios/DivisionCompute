@@ -86,6 +86,19 @@ namespace DivisionEngine
         public DivisionCommandList CreateCommandList() => new(_context, this);
 
         /// <summary>
+        /// Returns this queue's GPU timestamp counter frequency in ticks per second,
+        /// for converting D3D12 timestamp query values into durations.
+        /// </summary>
+        public ulong GetTimestampFrequency()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            Result result = _queue.GetTimestampFrequency(out ulong frequency);
+            if (result.Failure)
+                throw new InvalidOperationException($"Could not query the GPU timestamp frequency: {result.Description}");
+            return frequency;
+        }
+
+        /// <summary>
         /// Makes the GPU wait on this queue for a fence value.
         /// </summary>
         public void Wait(DivisionFence fence, ulong value)

@@ -94,12 +94,26 @@ namespace DivisionEngine
         // bytecode size, and with a peak private-memory footprint from ~0.3 GB for a tiny
         // kernel to ~10.7 GB for ExecuteSer (cs_6_0 -Od, measured with artifacts/pso-probe).
         // Creating every kernel on its own thread can therefore exhaust a 16 GB machine, so
-        // parallelism is opt-in and memory-budgeted. Small kernels may overlap a large JIT
-        // when their estimated peaks fit; large kernels only run concurrently when the
-        // budget explicitly allows it.
-        private const int DefaultPsoWorkers = 1;
+        // parallelism is memory-budgeted and on by default (half the cores, capped at six;
+        // the budget below decides which kernels may overlap). Small kernels may overlap a
+        // large JIT when their estimated peaks fit; large kernels only run concurrently
+        // when the budget explicitly allows it. DIVISION_COMPUTE_PSO_WORKERS=1 restores
+        // strictly serial creation.
+        private static int DefaultPsoWorkers => Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
         private const long LargeKernelBytecodeBytes = 1L << 20;
         private const long PsoColdThresholdMs = 250;
+        private const long MeasuredPsoMemoryBudgetMb = 4800;
+        private const long PsoMemorySafetyFloorMb = 512;
+
+        // Measured launch order for the parallel scheduler (2026-12-21). Starting Execute
+        // alongside ExecuteEdge, then filling the gap with ExecuteRefraction before
+        // ExecuteReflection, shortened the cold PSO phase at the auto memory budget from
+        // 238 s to ~211 s on the RTX 3060 / 16 GB reference machine (serial baseline 349 s).
+        // Kernels not listed here keep their declaration order after the listed ones.
+        private static readonly string[] PsoSchedulingOrder =
+        [
+            "ExecuteEdge", "Execute", "ExecuteRefraction", "ExecuteReflection", "ExecuteDebug", "ExecuteSer",
+        ];
 
         /// <summary>
         /// Conservative estimate of the peak private memory the driver needs while JITting
@@ -134,9 +148,12 @@ namespace DivisionEngine
 
         /// <summary>
         /// Memory budget for concurrent pipeline-state creation, in MiB. An explicit
-        /// <c>DIVISION_COMPUTE_PSO_MEMORY_BUDGET_MB</c> wins; otherwise the budget is the
-        /// available physical memory minus a reserve for the engine and the rest of the
-        /// session. A budget of 0 disables concurrency.
+        /// <c>DIVISION_COMPUTE_PSO_MEMORY_BUDGET_MB</c> wins; otherwise use the measured
+        /// 4,800 MB launch budget, clamped so at least 512 MB of physical memory stays free.
+        /// The old pure "available physical minus 2 GB" formula was too volatile on the
+        /// 16 GB reference machine: one post-build run saw only 5.3 GB free, fell to a
+        /// 3,375 MB budget and serialized the phase (336.8 s instead of ~211 s). A budget
+        /// of 0 disables concurrency.
         /// </summary>
         private static long ResolvePsoMemoryBudgetMb()
         {
@@ -150,8 +167,7 @@ namespace DivisionEngine
                 if (GlobalMemoryStatusEx(ref status) && status.AvailablePhysical > 0)
                 {
                     long availableMb = (long)(status.AvailablePhysical >> 20);
-                    long reserveMb = Math.Max(2048, (long)(status.TotalPhysical >> 20) / 8);
-                    return Math.Max(0, availableMb - reserveMb);
+                    return Math.Max(0, Math.Min(MeasuredPsoMemoryBudgetMb, availableMb - PsoMemorySafetyFloorMb));
                 }
             }
             catch
@@ -194,9 +210,10 @@ namespace DivisionEngine
                 Exception? firstError = null;
                 var tasks = new Task[count];
 
-                for (int i = 0; i < count; i++)
+                int[] launchOrder = BuildPsoLaunchOrder(compilation.KernelNames);
+                for (int step = 0; step < count; step++)
                 {
-                    int index = i;
+                    int index = launchOrder[step];
                     lock (gate)
                     {
                         // Wait until this kernel's estimated peak fits, unless it is the only
@@ -261,6 +278,32 @@ namespace DivisionEngine
             DivisionShaderCompiler.LogMessage(ShaderLogLevel.Info,
                 $"Shader '{ShaderName}': {count} pipeline state(s) created in {phaseMs:N0} ms " +
                 $"({mode}; {coldCount} cold/JIT, {count - coldCount} warm/cache hit)");
+        }
+
+        /// <summary>
+        /// Returns kernel indices in the order the parallel scheduler should launch them:
+        /// the measured <see cref="PsoSchedulingOrder"/> names first (when present), then any
+        /// other kernel in declaration order.
+        /// </summary>
+        private static int[] BuildPsoLaunchOrder(IReadOnlyList<string> kernelNames)
+        {
+            var order = new int[kernelNames.Count];
+            var used = new bool[kernelNames.Count];
+            int next = 0;
+            foreach (string name in PsoSchedulingOrder)
+            {
+                for (int i = 0; i < kernelNames.Count; i++)
+                {
+                    if (used[i] || !string.Equals(kernelNames[i], name, StringComparison.Ordinal)) continue;
+                    order[next++] = i;
+                    used[i] = true;
+                    break;
+                }
+            }
+            for (int i = 0; i < kernelNames.Count; i++)
+                if (!used[i])
+                    order[next++] = i;
+            return order;
         }
 
         /// <summary>
