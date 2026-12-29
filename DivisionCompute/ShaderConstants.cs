@@ -25,5 +25,10 @@ namespace DivisionEngine
         /// Suffix applied to generated structured-buffer length helper functions.
         /// </summary>
         internal const string BufferLengthHelperPrefix = "DivisionBufferLength_";
+
+        /// <summary>
+        /// Prefix applied to generated HLSL helper functions for <c>DivisionEngine.Atomics</c>.
+        /// </summary>
+        internal const string AtomicsHelperPrefix = "DivisionAtomics_";
     }
 }

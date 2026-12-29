@@ -77,7 +77,8 @@ namespace DivisionEngine
                 throw new InvalidOperationException($"Work graph '{ShaderName}' has an empty bytecode blob.");
 
             _layout = [.. layout];
-            _bindingLayout = DivisionBindingLayout.Create(context, _layout);
+            _bindingLayout = DivisionBindingLayout.Create(context, _layout,
+                useWrapSampler: compilation.HLSLCode.Contains("DivisionWrapSampler"));
 
             if (uniforms is not null && uniforms.Fields.Count > 0)
             {

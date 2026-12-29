@@ -146,6 +146,13 @@ namespace DivisionEngine
         internal object SyncRoot { get; }
 
         internal DivisionUploadAllocator UploadAllocator => _uploadAllocator;
+
+        /// <summary>
+        /// Bytes left in the upload ring before the next allocation would wrap (and drain all
+        /// queues). Batched command-list recording polls this so it can submit its list before
+        /// a uniform allocation forces a wrap while a command list is still open.
+        /// </summary>
+        public ulong UploadRingRemainingBytes => _uploadAllocator.RemainingBytes;
         internal bool HasOpenCommandLists => _openCommandListCount > 0;
         internal ID3D12DescriptorHeap DescriptorHeap => _descriptorHeap;
 

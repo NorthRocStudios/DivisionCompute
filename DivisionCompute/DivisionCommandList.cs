@@ -180,6 +180,24 @@ namespace DivisionEngine
         }
 
         /// <summary>
+        /// Adds a GPU-side wait on <paramref name="queue"/>'s completion fence before this list
+        /// executes. Readback copies use this to order a copy behind a producer on another queue
+        /// even when <see cref="DivisionComputeContextOptions.AutoSynchronizeQueues"/> is disabled.
+        /// </summary>
+        internal void AddQueueWait(DivisionCommandQueue queue, ulong fenceValue)
+        {
+            ArgumentNullException.ThrowIfNull(queue);
+
+            if (fenceValue == 0)
+                return;
+
+            if (!_recording)
+                throw new InvalidOperationException("The command list is no longer recording.");
+
+            _extraWaits.Add((queue, fenceValue));
+        }
+
+        /// <summary>
         /// Closes and submits the command list on its queue. Cross-queue waits are
         /// inserted before execution when configured.
         /// </summary>

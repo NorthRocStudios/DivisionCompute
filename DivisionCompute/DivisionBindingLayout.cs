@@ -25,7 +25,8 @@ namespace DivisionEngine
             uint uavCount,
             uint srvParamIndex,
             uint uavParamIndex,
-            ID3D12RootSignature rootSignature)
+            ID3D12RootSignature rootSignature,
+            bool usesWrapSampler)
         {
             Resources = resources;
             SrvCount = srvCount;
@@ -33,6 +34,7 @@ namespace DivisionEngine
             SrvParamIndex = srvParamIndex;
             UavParamIndex = uavParamIndex;
             RootSignature = rootSignature;
+            UsesWrapSampler = usesWrapSampler;
         }
 
         internal (string Name, uint Slot, string Kind)[] Resources { get; }
@@ -44,9 +46,13 @@ namespace DivisionEngine
         internal bool HasSrv => SrvCount > 0;
         internal bool HasUav => UavCount > 0;
 
+        /// <summary>True when this root signature includes the s1 linear/Wrap static sampler.</summary>
+        internal bool UsesWrapSampler { get; }
+
         internal static DivisionBindingLayout Create(
             DivisionComputeContext context,
-            IReadOnlyList<(string name, uint slot, string kind)> layout)
+            IReadOnlyList<(string name, uint slot, string kind)> layout,
+            bool useWrapSampler = false)
         {
             uint srvCount = 0;
             uint uavCount = 0;
@@ -125,10 +131,37 @@ namespace DivisionEngine
                 ShaderVisibility = ShaderVisibility.All,
             };
 
+            // Second static sampler for read-only Texture3D.SampleLevel calls: linear
+            // filter with Wrap addressing (the cloud noise volumes tile; 2D samples
+            // keep the s0 Clamp sampler they rely on).
+            var wrapSampler = new StaticSamplerDescription
+            {
+                Filter = Filter.MinMagMipLinear,
+                AddressU = TextureAddressMode.Wrap,
+                AddressV = TextureAddressMode.Wrap,
+                AddressW = TextureAddressMode.Wrap,
+                MipLODBias = 0,
+                MaxAnisotropy = 1,
+                ComparisonFunction = ComparisonFunction.Never,
+                BorderColor = StaticBorderColor.TransparentBlack,
+                MinLOD = 0,
+                MaxLOD = float.MaxValue,
+                ShaderRegister = 1,
+                RegisterSpace = 0,
+                ShaderVisibility = ShaderVisibility.All,
+            };
+
+            // Only a shader that actually declares DivisionWrapSampler gets the second
+            // static sampler; every other shader keeps the exact pre-change [sampler]
+            // root signature (a changed root signature invalidates the driver PSO cache).
+            StaticSamplerDescription[] staticSamplers = useWrapSampler
+                ? [sampler, wrapSampler]
+                : [sampler];
+
             var description = new RootSignatureDescription(
                 RootSignatureFlags.None,
                 parameters.ToArray(),
-                [sampler]);
+                staticSamplers);
 
             ID3D12RootSignature rootSignature = context.Device.CreateRootSignature(
                 description,
@@ -140,7 +173,8 @@ namespace DivisionEngine
                 uavCount,
                 srvParamIndex,
                 uavParamIndex,
-                rootSignature);
+                rootSignature,
+                useWrapSampler);
         }
 
         /// <inheritdoc/>

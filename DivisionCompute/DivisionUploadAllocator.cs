@@ -64,6 +64,19 @@ namespace DivisionEngine
         internal ulong Capacity { get; }
 
         /// <summary>
+        /// Bytes that can still be allocated before the next allocation would wrap and drain
+        /// the queues. Conservative: assumes the next allocation is 512-byte aligned.
+        /// </summary>
+        internal ulong RemainingBytes
+        {
+            get
+            {
+                ulong aligned = AlignUp(_offset, 512);
+                return aligned >= Capacity ? 0 : Capacity - aligned;
+            }
+        }
+
+        /// <summary>
         /// Largest single allocation the ring can serve. Buffer and texture uploads
         /// larger than this are split into chunks of at most this size.
         /// </summary>

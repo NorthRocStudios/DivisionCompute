@@ -62,7 +62,8 @@ namespace DivisionEngine
                     $"but {compilation.KernelNames.Count} kernel names.");
 
             _layout = [.. layout];
-            _bindingLayout = DivisionBindingLayout.Create(context, _layout);
+            _bindingLayout = DivisionBindingLayout.Create(context, _layout,
+                useWrapSampler: compilation.HLSLCode.Contains("DivisionWrapSampler"));
 
             if (uniforms is not null && uniforms.Fields.Count > 0)
             {
@@ -102,8 +103,21 @@ namespace DivisionEngine
         private static int DefaultPsoWorkers => Math.Clamp(Environment.ProcessorCount / 2, 2, 6);
         private const long LargeKernelBytecodeBytes = 1L << 20;
         private const long PsoColdThresholdMs = 250;
-        private const long MeasuredPsoMemoryBudgetMb = 4800;
+        // Cold O2 SDF PSO on the RTX 3060 / 16 GB reference machine (same 5.06 MB bytecode):
+        // 4,800 MB budget -> 304.5 s (21 Dec) and 376.4 s (28 Dec, busy machine); 6,000 MB ->
+        // 211 s (21 Dec) and 212.0 s (28 Dec). 6,000 lets ExecuteReflection (3,703 MB est.)
+        // and ExecuteSer (1,205 MB est.) overlap; at 4,800 their 4,908 MB pair serialises.
+        private const long MeasuredPsoMemoryBudgetMb = 6000;
         private const long PsoMemorySafetyFloorMb = 512;
+        // At/above this much total physical RAM (a 16 GB machine reports ~16,310 MB) the
+        // measured 6,000 MB budget is used directly; smaller machines keep the
+        // available-minus-floor clamp. The 2026-12-28 A/B showed the available-based clamp
+        // resolving only 1,595-3,984 MB after the editor had loaded the world on the 16 GB
+        // reference machine (Ser serialised, 321-324 s) while peak private was 6.0-7.0 GB
+        // for serial and parallel runs alike.
+        private const long PsoFullBudgetMinTotalMb = 15000;
+        // On the full-budget path, serialise if the machine is nearly out of memory anyway.
+        private const long PsoFullBudgetMinAvailableMb = 1024;
 
         // Measured launch order for the parallel scheduler (2026-12-21). Starting Execute
         // alongside ExecuteEdge, then filling the gap with ExecuteRefraction before
@@ -149,11 +163,19 @@ namespace DivisionEngine
         /// <summary>
         /// Memory budget for concurrent pipeline-state creation, in MiB. An explicit
         /// <c>DIVISION_COMPUTE_PSO_MEMORY_BUDGET_MB</c> wins; otherwise use the measured
-        /// 4,800 MB launch budget, clamped so at least 512 MB of physical memory stays free.
-        /// The old pure "available physical minus 2 GB" formula was too volatile on the
-        /// 16 GB reference machine: one post-build run saw only 5.3 GB free, fell to a
-        /// 3,375 MB budget and serialized the phase (336.8 s instead of ~211 s). A budget
-        /// of 0 disables concurrency.
+        /// 6,000 MB launch budget directly on machines with at least 15,000 MB of physical
+        /// RAM (unless available physical memory is below 1,024 MB), and clamp it to
+        /// available-minus-512 MB on smaller machines.
+        /// Raised from 4,800 MB on 2026-12-28: at 4,800 the SDF kernels' Reflection
+        /// (3,703 MB est.) + Ser (1,205 MB est.) pair (4,908 MB) could not overlap and a
+        /// cold build on the terrain-rewrite world took 376.4 s; the same bytecode took
+        /// 212.0 s at 6,000 MB (-43.7%), peaking at 6.2 GB private and 0.97 GB free on the
+        /// 16 GB reference machine. The available-based clamp alone then serialised the
+        /// default path (1,595-3,984 MB effective -> 321-324 s) because loading the editor
+        /// world leaves only 2-4.5 GB available; hence the total-RAM rule above. The old
+        /// pure "available physical minus 2 GB" formula was too volatile: one post-build
+        /// run saw only 5.3 GB free, fell to a 3,375 MB budget and serialized the phase
+        /// (336.8 s instead of ~211 s). A budget of 0 disables concurrency.
         /// </summary>
         private static long ResolvePsoMemoryBudgetMb()
         {
@@ -164,9 +186,12 @@ namespace DivisionEngine
             try
             {
                 var status = new MemoryStatusEx { Length = (uint)Marshal.SizeOf<MemoryStatusEx>() };
-                if (GlobalMemoryStatusEx(ref status) && status.AvailablePhysical > 0)
+                if (GlobalMemoryStatusEx(ref status) && status.AvailablePhysical > 0 && status.TotalPhysical > 0)
                 {
                     long availableMb = (long)(status.AvailablePhysical >> 20);
+                    long totalMb = (long)(status.TotalPhysical >> 20);
+                    if (totalMb >= PsoFullBudgetMinTotalMb && availableMb >= PsoFullBudgetMinAvailableMb)
+                        return MeasuredPsoMemoryBudgetMb;
                     return Math.Max(0, Math.Min(MeasuredPsoMemoryBudgetMb, availableMb - PsoMemorySafetyFloorMb));
                 }
             }
@@ -272,9 +297,11 @@ namespace DivisionEngine
             PipelineStateMilliseconds = phaseMs;
             ColdPipelineStateCount = coldCount;
             PipelineStatesCreatedInParallel = parallel;
+            PipelineStateWorkers = workers;
+            PipelineStateMemoryBudgetMb = budgetMb;
             string mode = parallel
-                ? $"parallel, budget {budgetMb:N0} MB"
-                : "serial";
+                ? $"parallel, budget {budgetMb:N0} MB, {workers} worker(s)"
+                : $"serial, {workers} worker(s)";
             DivisionShaderCompiler.LogMessage(ShaderLogLevel.Info,
                 $"Shader '{ShaderName}': {count} pipeline state(s) created in {phaseMs:N0} ms " +
                 $"({mode}; {coldCount} cold/JIT, {count - coldCount} warm/cache hit)");
@@ -404,6 +431,12 @@ namespace DivisionEngine
         /// <summary>True when this shader created more than one kernel with the parallel scheduler.</summary>
         public bool PipelineStatesCreatedInParallel { get; private set; }
 
+        /// <summary>Effective number of PSO workers resolved for the last build (1 = serial).</summary>
+        public int PipelineStateWorkers { get; private set; }
+
+        /// <summary>Effective PSO memory budget in MiB after the environment override / free-RAM clamp (0 = serial).</summary>
+        public long PipelineStateMemoryBudgetMb { get; private set; }
+
         /// <summary>True when the shader declares uniforms (plain, non-resource fields).</summary>
         public bool HasUniforms => _uniformLayout is { Fields.Count: > 0 };
 
@@ -416,6 +449,18 @@ namespace DivisionEngine
         /// register slot, and kind (<c>"SRV"</c> or <c>"UAV"</c>).
         /// </summary>
         public IReadOnlyList<(string name, uint slot, string kind)> ResourceLayout => _layout;
+
+        /// <summary>
+        /// Size in bytes of the packed uniform block, or 0 when the shader declares no
+        /// uniforms. Batched recording uses this for upload-ring headroom checks.
+        /// </summary>
+        public int UniformByteSize => _uniformBytes?.Length ?? 0;
+
+        /// <summary>
+        /// Number of descriptor-heap slots one dispatch allocates from the command list's
+        /// local arena: every SRV and UAV slot in the binding layout.
+        /// </summary>
+        public int DescriptorCount => (int)(_bindingLayout.SrvCount + _bindingLayout.UavCount);
 
         #region uniforms
 

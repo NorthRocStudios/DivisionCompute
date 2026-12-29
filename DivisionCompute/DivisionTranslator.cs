@@ -30,6 +30,11 @@ namespace DivisionEngine
         private int? threadsX, threadsY, threadsZ;
         private INamedTypeSymbol? shaderSymbol;
 
+        // Set once a Texture3DExtensions.SampleLevel call is translated: only then is
+        // the linear/Wrap sampler at s1 declared. A mere Texture3D field (or indexer
+        // use) must not change the HLSL, or unrelated shader cache entries miss.
+        private bool usesTexture3DSample;
+
         // Storage for translation
         private readonly List<string> resourceDeclarations = [];
         private readonly List<string> variableDeclarations = [];
@@ -40,6 +45,12 @@ namespace DivisionEngine
         private readonly List<string> kernelNames = [];
         private readonly HashSet<string> processedStructs = [];
         private readonly Dictionary<string, string> bufferLengthHelpers = [];
+        private readonly HashSet<string> shaderResourceFieldNames = new(StringComparer.Ordinal);
+
+        // Atomics helper functions (DivisionAtomics_*) are emitted only when a
+        // DivisionEngine.Atomics call is translated. Non-atomics shaders must keep
+        // producing byte-identical HLSL.
+        private readonly HashSet<string> usedAtomicsHelpers = new(StringComparer.Ordinal);
 
         // External static helper classes (ShaderMath, PBR, ...) translated on demand.
         private readonly Dictionary<string, string> helperMethodNames = new(StringComparer.Ordinal);
@@ -79,6 +90,7 @@ namespace DivisionEngine
             // structs that are not part of the source project.
             shaderSymbol = semanticModel.GetDeclaredSymbol(shaderStruct);
             IsWorkGraph = IsWorkGraphStruct(shaderStruct);
+            usesTexture3DSample = false;
 
             List<MethodDeclarationSyntax> kernels = FindAllKernels(shaderStruct);
             List<MethodDeclarationSyntax> inlineFuncs = FindAllInlineFunctions(shaderStruct);
@@ -127,7 +139,27 @@ namespace DivisionEngine
             if (UsesReadOnlyTexture2D())
                 hlsl.AppendLine("SamplerState DivisionDefaultSampler : register(s0);");
 
+            // Emit the linear/Wrap sampler at s1 only when a Texture3DExtensions.
+            // SampleLevel call was actually translated: a shader that merely declares
+            // a Texture3D field (or only indexes it) must keep its HLSL unchanged, or
+            // its shader cache entry misses for a sampler it never uses.
+            if (usesTexture3DSample)
+                hlsl.AppendLine("SamplerState DivisionWrapSampler : register(s1);");
+
             foreach (string helper in bufferLengthHelpers.Values) hlsl.AppendLine(helper);
+
+            // Atomics helpers are emitted only when used, after the resource
+            // declarations (which they take as arguments) and before any function or
+            // kernel that calls them.
+            if (usedAtomicsHelpers.Count > 0)
+            {
+                foreach ((string helperName, string definition) in AtomicsHelperDefinitions)
+                {
+                    if (usedAtomicsHelpers.Contains(helperName))
+                        hlsl.Append(definition);
+                }
+                hlsl.AppendLine();
+            }
 
             // HLSL requires a declaration before use. Emit prototypes so helper
             // methods can call each other regardless of the order they appear in the
@@ -977,6 +1009,12 @@ namespace DivisionEngine
         {
             IMethodSymbol? methodSymbol = semanticModel.GetSymbolInfo(node).Symbol as IMethodSymbol;
 
+            // DivisionEngine.Atomics calls map to generated Interlocked* helper
+            // functions. Handle them before helper-class translation so Atomics is
+            // never treated as a normal helper class.
+            if (TryEmitAtomicsInvocation(node, methodSymbol))
+                return;
+
             // Wave/Quad shader intrinsics map one-to-one onto HLSL intrinsics.
             if (methodSymbol is not null && TryGetIntrinsicName(methodSymbol, out string? intrinsicName))
             {
@@ -991,14 +1029,18 @@ namespace DivisionEngine
                 return;
             }
 
-            // Texture2D extension methods 
+            // Texture2D / Texture3D extension methods
             // C#: input.Sample(uv) → HLSL: input.Sample(DivisionDefaultSampler, uv)
+            // C#: volume.SampleLevel(uvw, lod) → HLSL: volume.SampleLevel(DivisionWrapSampler, uvw, lod)
             // C#: input.Load(coord) → HLSL: input.Load(int3(coord, 0))
             if (methodSymbol is { MethodKind: MethodKind.ReducedExtension } &&
-                methodSymbol.ContainingType?.Name == "Texture2DExtensions" &&
+                (methodSymbol.ContainingType?.Name is "Texture2DExtensions" or "Texture3DExtensions") &&
                 node.Expression is MemberAccessExpressionSyntax texAccess)
             {
                 ExpressionSyntax textureInstance = texAccess.Expression;
+                bool isTexture3D = methodSymbol.ContainingType?.Name == "Texture3DExtensions";
+                if (isTexture3D && methodSymbol.Name == "SampleLevel")
+                    usesTexture3DSample = true;
 
                 // HLSL requires int3(coord, mipLevel)
                 if (methodSymbol.Name == "Load")
@@ -1015,11 +1057,11 @@ namespace DivisionEngine
                     return;
                 }
 
-                // Sample / SampleLevel
+                // Sample / SampleLevel: Texture3D uses the linear/Wrap sampler at s1.
                 Visit(textureInstance);
                 hlsl.Append('.');
                 hlsl.Append(methodSymbol.Name);
-                hlsl.Append("(DivisionDefaultSampler");
+                hlsl.Append(isTexture3D ? "(DivisionWrapSampler" : "(DivisionDefaultSampler");
                 for (int i = 0; i < node.ArgumentList.Arguments.Count; i++)
                 {
                     hlsl.Append(", ");
@@ -1996,6 +2038,7 @@ namespace DivisionEngine
                                 : $"t{srvSlot++}";
                             hlslDeclaration = hlslDeclaration.TrimEnd(';') + $" : register({register});";
                         }
+                        shaderResourceFieldNames.Add(fieldName);
                         resourceDeclarations.Add(hlslDeclaration);
                     }
                 }
@@ -2467,6 +2510,8 @@ namespace DivisionEngine
             }
             if (type.Name == "Barriers" && namespaceName == "DivisionEngine")
                 return false;
+            if (type.Name == "Atomics" && namespaceName == "DivisionEngine")
+                return false;
             if (namespaceName is not null && namespaceName.StartsWith("System", StringComparison.Ordinal)) return false;
 
             string? shaderFullName = shaderType?.FullName;
@@ -2491,6 +2536,413 @@ namespace DivisionEngine
                 or "DispatchNodeInputRecord" or "RWDispatchNodeInputRecord"
                 or "ThreadNodeInputRecord" or "RWThreadNodeInputRecord"
                 or "GroupNodeInputRecords" or "RWGroupNodeInputRecords" or "EmptyNodeInput";
+        }
+
+        /// <summary>
+        /// True when the symbol is a static method on <c>DivisionEngine.Atomics</c>.
+        /// </summary>
+        private static bool IsAtomicsMethod(IMethodSymbol method)
+            => method.IsStatic && IsAtomicsType(method.ContainingType);
+
+        /// <summary>
+        /// True when the type is the shader-only <c>DivisionEngine.Atomics</c> class.
+        /// </summary>
+        private static bool IsAtomicsType(ITypeSymbol? type)
+            => type is INamedTypeSymbol named
+               && named.TypeKind == TypeKind.Class
+               && named.Name == "Atomics"
+               && named.ContainingNamespace?.ToDisplayString() == "DivisionEngine";
+
+        /// <summary>
+        /// Translates a call to <c>DivisionEngine.Atomics</c>. Returns false when the
+        /// invocation does not target Atomics. Throws for a call that clearly targets
+        /// Atomics but could not be bound (wrong argument count or buffer type), so
+        /// broken calls never turn into raw C# text in the HLSL.
+        /// </summary>
+        private bool TryEmitAtomicsInvocation(InvocationExpressionSyntax node, IMethodSymbol? methodSymbol)
+        {
+            if (methodSymbol is not null && IsAtomicsMethod(methodSymbol))
+            {
+                EmitAtomicsInvocation(node, methodSymbol);
+                return true;
+            }
+
+            if (methodSymbol is not null || !IsUnresolvedAtomicsInvocation(node))
+                return false;
+
+            throw new NotSupportedException(
+                $"Invalid DivisionEngine.Atomics call '{node}'. Expected one of the Atomics methods with an " +
+                "RWStructuredBuffer<int> or RWStructuredBuffer<uint> [ShaderResource] field as the first argument, " +
+                "an int/uint index, and scalar operands matching the operation (for example " +
+                "Atomics.Add(counter, index, 1) or Atomics.AddFloat(floatBits, index, 1.0f)).");
+        }
+
+        /// <summary>
+        /// True when an unbound invocation names Atomics or its method group, which
+        /// means C# overload resolution rejected the argument list.
+        /// </summary>
+        private bool IsUnresolvedAtomicsInvocation(InvocationExpressionSyntax node)
+        {
+            SymbolInfo info = semanticModel.GetSymbolInfo(node);
+            foreach (ISymbol candidate in info.CandidateSymbols)
+            {
+                if (candidate is IMethodSymbol candidateMethod && IsAtomicsMethod(candidateMethod))
+                    return true;
+            }
+
+            if (node.Expression is MemberAccessExpressionSyntax { Expression: ExpressionSyntax receiver } &&
+                IsAtomicsType(semanticModel.GetTypeInfo(receiver).Type))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Emits one Atomics invocation as a call to the matching generated helper,
+        /// validating the argument shapes first.
+        /// </summary>
+        private void EmitAtomicsInvocation(InvocationExpressionSyntax node, IMethodSymbol method)
+        {
+            if (!TryGetAtomicsOperation(method.Name, out string helperStem, out int argumentCount, out bool floatOnly))
+            {
+                throw new NotSupportedException(
+                    $"Unknown DivisionEngine.Atomics operation '{method.Name}'. Supported operations: Add, AddReturn, Min, " +
+                    "Max, Exchange, CompareExchange, And, Or, Xor, AddFloat, AddFloatReturn, MinFloat, MaxFloat, " +
+                    "ExchangeFloat, CompareExchangeFloat, LoadFloat and StoreFloat.");
+            }
+
+            ArgumentListSyntax arguments = node.ArgumentList;
+            if (arguments.Arguments.Count != argumentCount || method.Parameters.Length != argumentCount)
+            {
+                throw new NotSupportedException(
+                    $"Atomics.{method.Name} expects {argumentCount} argument(s), but the call has " +
+                    $"{arguments.Arguments.Count}.");
+            }
+
+            foreach (ArgumentSyntax argument in arguments.Arguments)
+            {
+                if (argument.NameColon is not null)
+                {
+                    throw new NotSupportedException(
+                        $"Atomics.{method.Name} does not support named arguments; pass the buffer, index and operands positionally.");
+                }
+
+                if (!argument.RefKindKeyword.IsKind(SyntaxKind.None))
+                {
+                    throw new NotSupportedException(
+                        $"Atomics.{method.Name} does not support ref/out/in arguments; pass operands by value.");
+                }
+            }
+
+            if (!TryGetAtomicsBufferArgument(
+                    arguments.Arguments[0],
+                    out SpecialType elementType,
+                    out string fieldName,
+                    out string error))
+            {
+                throw new NotSupportedException(error);
+            }
+
+            if (!TryGetRWStructuredBufferElementType(method.Parameters[0].Type, out SpecialType expectedElementType) ||
+                expectedElementType != elementType)
+            {
+                throw new NotSupportedException(
+                    $"Atomics.{method.Name} does not accept buffer '{fieldName}' of element type " +
+                    $"'{ElementTypeDisplayName(elementType)}'.");
+            }
+
+            if (!TryValidateAtomicsIndex(arguments.Arguments[1], method.Name, out error))
+                throw new NotSupportedException(error);
+
+            for (int i = 2; i < arguments.Arguments.Count; i++)
+            {
+                ITypeSymbol? operandType = semanticModel.GetTypeInfo(arguments.Arguments[i].Expression).ConvertedType;
+                if (operandType?.SpecialType is not (
+                        SpecialType.System_Int32 or
+                        SpecialType.System_UInt32 or
+                        SpecialType.System_Single))
+                {
+                    throw new NotSupportedException(
+                        $"Atomics.{method.Name} operand '{arguments.Arguments[i].Expression}' must be an int, uint or float " +
+                        $"value, but has type '{operandType?.ToDisplayString() ?? "unknown"}'.");
+                }
+            }
+
+            string suffix = floatOnly
+                ? "Float"
+                : elementType == SpecialType.System_Int32 ? "Int" : "UInt";
+            string helperName = DivisionShaderConstants.AtomicsHelperPrefix + helperStem + suffix;
+            if (!AtomicsHelperNames.Contains(helperName))
+            {
+                throw new InvalidOperationException(
+                    $"Internal translator error: no generated HLSL helper is registered for '{helperName}'.");
+            }
+
+            usedAtomicsHelpers.Add(helperName);
+            hlsl.Append(helperName);
+            hlsl.Append('(');
+            for (int i = 0; i < arguments.Arguments.Count; i++)
+            {
+                if (i > 0) hlsl.Append(", ");
+                AppendArgument(arguments.Arguments[i]);
+            }
+            hlsl.Append(')');
+        }
+
+        /// <summary>
+        /// Validates the first Atomics argument: it must name an <c>[ShaderResource]</c>
+        /// field of the shader struct whose type is <c>RWStructuredBuffer&lt;int&gt;</c> or
+        /// <c>RWStructuredBuffer&lt;uint&gt;</c>.
+        /// </summary>
+        private bool TryGetAtomicsBufferArgument(
+            ArgumentSyntax argument,
+            out SpecialType elementType,
+            out string fieldName,
+            out string error)
+        {
+            elementType = SpecialType.None;
+            fieldName = string.Empty;
+            error = string.Empty;
+
+            if (argument.Expression is not IdentifierNameSyntax identifier)
+            {
+                error = $"Atomics buffer argument '{argument.Expression}' must be the name of a [ShaderResource] buffer field.";
+                return false;
+            }
+
+            fieldName = identifier.Identifier.Text;
+            if (!shaderResourceFieldNames.Contains(fieldName) ||
+                semanticModel.GetSymbolInfo(argument.Expression).Symbol is not IFieldSymbol { IsStatic: false })
+            {
+                error = $"Atomics buffer argument '{fieldName}' is not a [ShaderResource] field of the shader struct. " +
+                        "Declare it as [ShaderResource] public RWStructuredBuffer<int> or RWStructuredBuffer<uint>.";
+                return false;
+            }
+
+            ITypeSymbol? bufferType = semanticModel.GetTypeInfo(argument.Expression).Type;
+            if (!TryGetRWStructuredBufferElementType(bufferType, out elementType) ||
+                elementType is not (SpecialType.System_Int32 or SpecialType.System_UInt32))
+            {
+                error = $"Atomics buffer argument '{fieldName}' must be an RWStructuredBuffer<int> or RWStructuredBuffer<uint> " +
+                        $"shader resource, but has type '{bufferType?.ToDisplayString() ?? "unknown"}'.";
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Returns the element type when the type is <c>RWStructuredBuffer&lt;T&gt;</c>
+        /// from <c>DivisionEngine.Graphics</c>.
+        /// </summary>
+        private static bool TryGetRWStructuredBufferElementType(ITypeSymbol? type, out SpecialType elementType)
+        {
+            elementType = SpecialType.None;
+            if (type is not INamedTypeSymbol { Name: "RWStructuredBuffer", TypeArguments.Length: 1 } named ||
+                named.ContainingNamespace?.ToDisplayString() != "DivisionEngine.Graphics")
+            {
+                return false;
+            }
+
+            elementType = named.TypeArguments[0].SpecialType;
+            return elementType != SpecialType.None;
+        }
+
+        /// <summary>
+        /// Validates the Atomics index argument: int or uint, matching the C# API.
+        /// </summary>
+        private bool TryValidateAtomicsIndex(ArgumentSyntax argument, string methodName, out string error)
+        {
+            error = string.Empty;
+            ITypeSymbol? indexType = semanticModel.GetTypeInfo(argument.Expression).ConvertedType;
+            if (indexType?.SpecialType is not (SpecialType.System_Int32 or SpecialType.System_UInt32))
+            {
+                error = $"Atomics.{methodName} index argument '{argument.Expression}' must be an int or uint, " +
+                        $"but has type '{indexType?.ToDisplayString() ?? "unknown"}'.";
+                return false;
+            }
+
+            return true;
+        }
+
+        private static string ElementTypeDisplayName(SpecialType elementType)
+            => elementType switch
+            {
+                SpecialType.System_Int32 => "int",
+                SpecialType.System_UInt32 => "uint",
+                SpecialType.System_Single => "float",
+                _ => elementType.ToString(),
+            };
+
+        /// <summary>
+        /// Maps an Atomics method name to its helper stem, expected argument count and
+        /// whether it is one of the float-bit helpers.
+        /// </summary>
+        private static bool TryGetAtomicsOperation(
+            string methodName,
+            out string helperStem,
+            out int argumentCount,
+            out bool floatOnly)
+        {
+            (helperStem, argumentCount, floatOnly) = methodName switch
+            {
+                "Add" => ("Add", 3, false),
+                "AddReturn" => ("AddReturn", 3, false),
+                "Min" => ("Min", 3, false),
+                "Max" => ("Max", 3, false),
+                "Exchange" => ("Exchange", 3, false),
+                "CompareExchange" => ("CompareExchange", 4, false),
+                "And" => ("And", 3, false),
+                "Or" => ("Or", 3, false),
+                "Xor" => ("Xor", 3, false),
+                "AddFloat" => ("Add", 3, true),
+                "AddFloatReturn" => ("AddReturn", 3, true),
+                "MinFloat" => ("Min", 3, true),
+                "MaxFloat" => ("Max", 3, true),
+                "ExchangeFloat" => ("Exchange", 3, true),
+                "CompareExchangeFloat" => ("CompareExchange", 4, true),
+                "LoadFloat" => ("Load", 2, true),
+                "StoreFloat" => ("Store", 3, true),
+                _ => (string.Empty, 0, false),
+            };
+
+            return helperStem.Length > 0;
+        }
+
+        private static readonly (string Name, string Definition)[] AtomicsHelperDefinitions = BuildAtomicsHelperDefinitions();
+
+        private static readonly HashSet<string> AtomicsHelperNames =
+            new(AtomicsHelperDefinitions.Select(helper => helper.Name), StringComparer.Ordinal);
+
+        /// <summary>
+        /// Builds the fixed, ordered table of generated HLSL helpers for
+        /// <c>DivisionEngine.Atomics</c>. Only used helpers are emitted, and only for
+        /// shaders that call Atomics, so unrelated shader HLSL is unchanged.
+        /// </summary>
+        private static (string Name, string Definition)[] BuildAtomicsHelperDefinitions()
+        {
+            var definitions = new List<(string Name, string Definition)>();
+
+            AddIntegerAtomicsHelpers(definitions, "Int", "int");
+            AddIntegerAtomicsHelpers(definitions, "UInt", "uint");
+
+            const string floatParameters = "RWStructuredBuffer<uint> buffer, uint index, float value";
+            const string floatCompareParameters =
+                "RWStructuredBuffer<uint> buffer, uint index, float compare, float value";
+
+            definitions.Add(AtomicsHelper("AddFloat", "void", floatParameters,
+                "uint assumed = buffer[index];",
+                "uint previous;",
+                "while (true)",
+                "{",
+                "    InterlockedCompareExchange(buffer[index], assumed, asuint(asfloat(assumed) + value), previous);",
+                "    if (previous == assumed)",
+                "        break;",
+                "    assumed = previous;",
+                "}"));
+            definitions.Add(AtomicsHelper("AddReturnFloat", "float", floatParameters,
+                "uint assumed = buffer[index];",
+                "uint previous;",
+                "while (true)",
+                "{",
+                "    InterlockedCompareExchange(buffer[index], assumed, asuint(asfloat(assumed) + value), previous);",
+                "    if (previous == assumed)",
+                "        return asfloat(assumed);",
+                "    assumed = previous;",
+                "}"));
+            definitions.Add(AtomicsHelper("MinFloat", "void", floatParameters,
+                "uint assumed = buffer[index];",
+                "uint previous;",
+                "while (true)",
+                "{",
+                "    InterlockedCompareExchange(buffer[index], assumed, asuint(min(asfloat(assumed), value)), previous);",
+                "    if (previous == assumed)",
+                "        break;",
+                "    assumed = previous;",
+                "}"));
+            definitions.Add(AtomicsHelper("MaxFloat", "void", floatParameters,
+                "uint assumed = buffer[index];",
+                "uint previous;",
+                "while (true)",
+                "{",
+                "    InterlockedCompareExchange(buffer[index], assumed, asuint(max(asfloat(assumed), value)), previous);",
+                "    if (previous == assumed)",
+                "        break;",
+                "    assumed = previous;",
+                "}"));
+            definitions.Add(AtomicsHelper("ExchangeFloat", "float", floatParameters,
+                "uint previous;",
+                "InterlockedExchange(buffer[index], asuint(value), previous);",
+                "return asfloat(previous);"));
+            definitions.Add(AtomicsHelper("CompareExchangeFloat", "float", floatCompareParameters,
+                "uint previous;",
+                "InterlockedCompareExchange(buffer[index], asuint(compare), asuint(value), previous);",
+                "return asfloat(previous);"));
+            definitions.Add(AtomicsHelper("LoadFloat", "float", "RWStructuredBuffer<uint> buffer, uint index",
+                "return asfloat(buffer[index]);"));
+            definitions.Add(AtomicsHelper("StoreFloat", "void", floatParameters,
+                "buffer[index] = asuint(value);"));
+
+            return [.. definitions];
+        }
+
+        /// <summary>
+        /// Adds the integer Add/AddReturn/Min/Max/Exchange/CompareExchange/And/Or/Xor
+        /// helpers for one element type.
+        /// </summary>
+        private static void AddIntegerAtomicsHelpers(
+            List<(string Name, string Definition)> definitions,
+            string suffix,
+            string type)
+        {
+            string valueParameters = $"RWStructuredBuffer<{type}> buffer, uint index, {type} value";
+            string compareParameters = $"RWStructuredBuffer<{type}> buffer, uint index, {type} compare, {type} value";
+
+            definitions.Add(AtomicsHelper($"Add{suffix}", "void", valueParameters,
+                "InterlockedAdd(buffer[index], value);"));
+            definitions.Add(AtomicsHelper($"AddReturn{suffix}", type, valueParameters,
+                $"{type} previous;",
+                "InterlockedAdd(buffer[index], value, previous);",
+                "return previous;"));
+            definitions.Add(AtomicsHelper($"Min{suffix}", "void", valueParameters,
+                "InterlockedMin(buffer[index], value);"));
+            definitions.Add(AtomicsHelper($"Max{suffix}", "void", valueParameters,
+                "InterlockedMax(buffer[index], value);"));
+            definitions.Add(AtomicsHelper($"Exchange{suffix}", type, valueParameters,
+                $"{type} previous;",
+                "InterlockedExchange(buffer[index], value, previous);",
+                "return previous;"));
+            definitions.Add(AtomicsHelper($"CompareExchange{suffix}", type, compareParameters,
+                $"{type} previous;",
+                "InterlockedCompareExchange(buffer[index], compare, value, previous);",
+                "return previous;"));
+            definitions.Add(AtomicsHelper($"And{suffix}", "void", valueParameters,
+                "InterlockedAnd(buffer[index], value);"));
+            definitions.Add(AtomicsHelper($"Or{suffix}", "void", valueParameters,
+                "InterlockedOr(buffer[index], value);"));
+            definitions.Add(AtomicsHelper($"Xor{suffix}", "void", valueParameters,
+                "InterlockedXor(buffer[index], value);"));
+        }
+
+        /// <summary>
+        /// Formats one generated Atomics helper definition. Line endings are always
+        /// <c>\n</c> so generated HLSL is deterministic across source checkouts.
+        /// </summary>
+        private static (string Name, string Definition) AtomicsHelper(
+            string name,
+            string returnType,
+            string parameters,
+            params string[] body)
+        {
+            string fullName = DivisionShaderConstants.AtomicsHelperPrefix + name;
+            var builder = new StringBuilder();
+            builder.Append(returnType).Append(' ').Append(fullName).Append('(').Append(parameters).Append(")\n{\n");
+            foreach (string line in body)
+                builder.Append("    ").Append(line).Append('\n');
+            builder.Append("}\n");
+            return (fullName, builder.ToString());
         }
 
         /// <summary>
